@@ -393,6 +393,7 @@ _MANDATE_CACHE: dict[str, Any] = {
     "daily_limit": 1000.0,
     "spent_today": 0.0,
     "validity_minutes": 60,
+    "allowed_categories": ["Smartphones", "Audio", "Computers", "Electronics"],
     "expires_at": "",
     "signature": "",
 }
@@ -517,7 +518,7 @@ async def _fw_mandate() -> dict[str, Any]:
     try:
         code, data = await _fw_call("GET", "/mandate", timeout=2.0)
         if code == 200 and isinstance(data, dict) and data:
-            for key in ("mandate_id", "max_single_tx", "daily_limit", "validity_minutes", "expires_at", "signature"):
+            for key in ("mandate_id", "max_single_tx", "daily_limit", "validity_minutes", "expires_at", "signature", "allowed_categories"):
                 if key in data:
                     _MANDATE_CACHE[key] = data[key]
     except FirewallUnavailable:
@@ -577,7 +578,11 @@ def _calc_breakdown(product: dict[str, Any], snap: dict[str, Any]) -> dict[str, 
     price = float(product.get("price_gel") or 0.0)
     max_single = snap["max_single_tx"]
     ceiling = snap["escalation_ceiling"]
+    allowed_cats = snap["mandate"].get("allowed_categories") or ["Smartphones", "Audio", "Computers", "Electronics"]
+    prod_cat = str(product.get("category") or "")
     reasons: list[str] = []
+    if prod_cat and allowed_cats and prod_cat not in allowed_cats:
+        reasons.append("CATEGORY_FORBIDDEN")
     if price > snap["remaining_total_budget"] + 1e-9:
         reasons.append("TOTAL_BUDGET")
     if price > snap["remaining_daily"] + 1e-9:
@@ -952,6 +957,7 @@ def _mandate_response(snap: dict[str, Any]) -> dict[str, Any]:
         "daily_limit": snap["daily_limit"],
         "total_budget": snap["total_budget"],
         "validity_minutes": m.get("validity_minutes"),
+        "allowed_categories": m.get("allowed_categories") or ["Smartphones", "Audio", "Computers", "Electronics"],
         "expires_at": m.get("expires_at"),
         "signature": m.get("signature"),
         "escalation_ceiling": snap["escalation_ceiling"],
@@ -975,6 +981,7 @@ class MandateBody(BaseModel):
     daily_limit: float = Field(gt=0)
     total_budget: Optional[float] = Field(default=None, ge=0)
     validity_minutes: int = Field(default=60, ge=1, le=1440)
+    allowed_categories: Optional[list[str]] = None
 
 
 @app.post("/api/mandate")
@@ -994,6 +1001,7 @@ async def save_mandate(body: MandateBody) -> dict[str, Any]:
                 "max_single_tx": body.max_single_tx,
                 "daily_limit": body.daily_limit,
                 "validity_minutes": body.validity_minutes,
+                "allowed_categories": body.allowed_categories,
             },
             timeout=5.0,
         )
@@ -1068,6 +1076,7 @@ def _new_tx(tx_id: str, product: dict[str, Any], status: str, decision: str, rea
         "product_id": product["id"],
         "item_name": f"{product['name']} ({product['merchant']})" if product.get("merchant") else product["name"],
         "merchant": product.get("merchant", ""),
+        "category": str(product.get("category") or ""),
         "amount_gel": float(product["price_gel"]),
         "status": status,
         "decision": decision,
@@ -1085,6 +1094,8 @@ def _new_tx(tx_id: str, product: dict[str, Any], status: str, decision: str, rea
 
 def _block_reply(row: dict[str, Any]) -> str:
     why = []
+    if "CATEGORY_FORBIDDEN" in row["reasons"]:
+        why.append(f"კატეგორია ({product.get('category', '')}) გამორთულია AP2 მანდატში")
     if "ABOVE_ESCALATION_CEILING" in row["reasons"]:
         why.append(f"ფასი ({_money(row['price'])} ₾) აჭარბებს ერთჯერადი ლიმიტის +10% ზღვარს ({_money(row['escalation_ceiling'])} ₾)")
     if "DAILY_BUDGET" in row["reasons"]:
@@ -1532,12 +1543,46 @@ async def refund_verify(file: UploadFile = File(...), tx_id: str = Form("")) -> 
         amount,
         "ALLOW" if approved else "BLOCK",
     )
+    dispute_report = None
+    if not approved:
+        dispute_id = _new_id("DSP")
+        dispute_report = {
+            "dispute_id": dispute_id,
+            "created_at": _now_iso(),
+            "tx_id": matched["tx_id"] if matched else (ref or "N/A"),
+            "tbc_pay_id": matched.get("tbc_pay_id", "N/A") if matched else "N/A",
+            "item_name": matched.get("item_name", "უცნობი პროდუქტი") if matched else "უცნობი პროდუქტი",
+            "amount_gel": amount,
+            "ai_vision_confidence": round(confidence, 2),
+            "suspicious_text_detected": suspicious,
+            "verdict_ka": reason,
+            "evidence_summary": f"ფოტო ფაილი: {file.filename or 'image.jpg'} ({len(data)} bytes) | სტატუსი: გადაცემულია ადამიანური არბიტრაჟისთვის",
+        }
+        await _fw_audit(dispute_id, f"DISPUTE_CASE_OPENED:{ref or 'REFUND'}", amount, "ESCALATE")
+
     return {
         "approved": approved,
         "confidence": round(confidence, 2),
         "reason_ka": reason,
         "refund_tx_id": refund_tx_id,
         "refund_amount_gel": amount if approved else 0.0,
+        "dispute_report": dispute_report,
+    }
+
+
+@app.post("/api/tbc/simulate-failure")
+async def simulate_tbc_failure() -> dict[str, Any]:
+    tx_id = _new_id("TX-ERR")
+    await _fw_audit(tx_id, "TBC_GATEWAY_TIMEOUT_504:ROLLBACK_OK", 0.0, "BLOCK")
+    _event("TBC_FAILURE_RECOVERED", tx_id=tx_id, amount=0.0, detail="Simulated TBC 504 Timeout -> Safe Rollback")
+    return {
+        "ok": False,
+        "tx_id": tx_id,
+        "error_code": "TBC_504_GATEWAY_TIMEOUT",
+        "reply_ka": (
+            f"⚠️ TBC TPay Sandbox ხარვეზის სიმულაცია ({tx_id}): ბანკის სერვერმა დააბრუნა 504 Timeout. "
+            "GE-Guard Pay-მ ავტომატურად გააუქმა ტოკენი, ბალანსი არ ჩამოჭრილა და ინციდენტი ჩაიწერა SHA-256 აუდიტში."
+        ),
     }
 
 

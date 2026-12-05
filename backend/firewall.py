@@ -64,6 +64,7 @@ def init_mandate():
             "daily_limit": 1000.0,
             "spent_today": 0.0,
             "validity_minutes": 60,
+    "allowed_categories": ["Smartphones", "Audio", "Computers", "Electronics"],
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat(),
             "signature": compute_hmac(mandate_id, 500.0, 1000.0),
         }
