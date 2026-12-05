@@ -28,7 +28,11 @@ export function App() {
   const [stage, setStage] = useState<ConversationStage>('IDLE');
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [lastRawRequest, setLastRawRequest] = useState<string>('');
-  const [activePendingTx, setActivePendingTx] = useState<{ txId: string; amount: number; title: string } | null>(null);
+  const [activePendingTx, setActivePendingTx] = useState<{
+    txId: string;
+    amount: number;
+    title: string;
+  } | null>(null);
   const [spentToday, setSpentToday] = useState<number>(0);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [history, setHistory] = useState<ActivityEntry[]>([]);
@@ -57,7 +61,7 @@ export function App() {
             {
               id: crypto.randomUUID(),
               sender: 'assistant',
-              text: `✅ ელფოსტის ტოკენი დადასტურებულია! პროდუქტი „${activePendingTx.title}“ (${activePendingTx.amount} ₾) წარმატებით შეძენილია და ქვითარი გამოგზავნილია მეილზე.`,
+              text: `✅ ელფოსტის ტოკენი დადასტურებულია! „${activePendingTx.title}“ (${activePendingTx.amount} ₾) შეძენილია TBC Sandbox-ის გავლით და ქვითარი გამოგზავნილია მეილზე.`,
               timestamp: nowTime(),
               status: 'ALLOW',
             },
@@ -78,8 +82,8 @@ export function App() {
               sender: 'assistant',
               text:
                 data.status === 'EXPIRED'
-                  ? `❌ გადახდის გაგრძელება ვერ მოხერხდა: 10-წუთიანი დადასტურების ვადა ამოიწურა. ოპერაცია ჩაიწერა აუდიტში.`
-                  : `❌ გადახდა უარყოფილია მომხმარებლის მიერ ელფოსტიდან. ოპერაცია ჩაიწერა აუდიტში.`,
+                  ? '❌ გადახდის გაგრძელება ვერ მოხერხდა: 10-წუთიანი დადასტურების ვადა ამოიწურა. ოპერაცია ჩაიწერა აუდიტში.'
+                  : '❌ გაუქმებულია მომხმარებლის მიერ ელფოსტიდან. ოპერაცია ჩაიწერა აუდიტში.',
               timestamp: nowTime(),
               status: 'BLOCK',
             },
@@ -126,7 +130,7 @@ export function App() {
       {
         id: crypto.randomUUID(),
         sender: 'assistant',
-        text: 'გამარჯობა! მე ვარ GE-Guard AI ასისტენტი.\n\nდაწყებამდე, გთხოვთ მომწეროთ თქვენი ელფოსტა (Email), რათა დავიმახსოვრო და შეკვეთის დასადასტურებლად იქ გამოგიგზავნოთ დაცული ტოკენი.',
+        text: 'გამარჯობა! მე ვარ GE-Guard AI ასისტენტი.\n\nდაწყებამდე, გთხოვთ მომწეროთ თქვენი ელფოსტა (Email), რათა დავიმახსოვრო და შეკვეთის დასადასტურებლად მხოლოდ იქ გამოგიგზავნოთ დაცული ტოკენი.',
         timestamp: nowTime(),
         status: 'INFO',
       },
@@ -172,24 +176,27 @@ export function App() {
         {
           id: crypto.randomUUID(),
           sender: 'assistant',
-          text: `მადლობა! ელფოსტა (${trimmed}) დამახსოვრებულია.\n\nახლა მომწერეთ რომელი პროდუქტის მოძებნა და შეძენა გსურთ (მაგ: iPhone 15, უსადენო მაუსი, ზამთრის ქურთუკი ან სმარტ საათი Ultra Pro)?`,
+          text: `მადლობა! ელფოსტა (${trimmed}) დამახსოვრებულია.\n\nახლა მომწერეთ რომელი რეალური პროდუქტის მოძებნა და მაღაზიების შედარება გსურთ (მაგ: iPhone 15, Samsung Galaxy S24, Apple AirPods Max, MacBook Pro)?`,
           timestamp: nowTime(),
           status: 'INFO',
           quick_replies: [
-            'iPhone 15 128GB',
-            'უსადენო მაუსი',
+            'iPhone 15',
+            'Samsung Galaxy S24',
+            'Apple AirPods Max',
             'iPhone 15 16GB RAM (ტესტი)',
-            'სმარტ საათი Ultra Pro (Injection ტესტი)',
+            'Smart Watch Ultra Pro (Injection ტესტი)',
           ],
         },
       ]);
       return;
     }
 
-    // 2. თუ მომხმარებელმა დაადასტურა ნაპოვნი პროდუქტის ყიდვა -> ვაგზავნით Firewall-ში და ვუშვებთ Email ტოკენს!
+    // 2. თუ მომხმარებელმა დაადასტურა ნაპოვნი პროდუქტის შეკვეთა -> იგზავნება ტოკენი მხოლოდ ელფოსტაზე!
     if (
       selectedProduct &&
-      (trimmed.includes('დიახ') || trimmed.includes('შევიძინოთ') || trimmed.toLowerCase().includes('yes'))
+      (trimmed.includes('დიახ') ||
+        trimmed.includes('შევიძინოთ') ||
+        trimmed.toLowerCase().includes('yes'))
     ) {
       const prod = selectedProduct;
       setSelectedProduct(null);
@@ -234,8 +241,12 @@ export function App() {
           return;
         }
 
-        // ESCALATE: გაიგზავნა 10-წუთიანი ტოკენი ელფოსტაზე -> ველოდებით მეილიდან დადასტურებას!
-        setActivePendingTx({ txId: data.tx_id, amount: prod.price_gel, title: prod.name });
+        // ESCALATE: ტოკენი გაიგზავნა მხოლოდ მითითებულ ელფოსტაზე -> ველოდებით პასუხს მეილიდან!
+        setActivePendingTx({
+          txId: data.tx_id,
+          amount: prod.price_gel,
+          title: `${prod.name} (${prod.merchant})`,
+        });
         setMessages((prev) => [
           ...prev,
           {
@@ -252,8 +263,8 @@ export function App() {
           {
             id: data.tx_id,
             timestamp: nowTime(),
-            title_ka: prod.name,
-            title_en: prod.name,
+            title_ka: `${prod.name} (${prod.merchant})`,
+            title_en: `${prod.name} (${prod.merchant})`,
             amount_gel: prod.price_gel,
             status: 'PENDING',
             reference: data.tx_id,
@@ -266,7 +277,7 @@ export function App() {
           {
             id: crypto.randomUUID(),
             sender: 'assistant',
-            text: 'შეცდომა: Backend სერვერი (port 8000) არ არის გაშვებული. გაუშვით backend/main.py მეილზე ტოკენის გასაგზავნად.',
+            text: 'შეცდომა: Backend სერვერი (port 8000) არ არის გაშვებული. გაუშვით Python სერვერები მეილზე ტოკენის გასაგზავნად.',
             timestamp: nowTime(),
             status: 'BLOCK',
           },
@@ -275,7 +286,7 @@ export function App() {
       return;
     }
 
-    // 3. პროდუქტის რეალური ძიება MCP კატალოგში (2-წამიანი სკანირებით)
+    // 3. რეალური პროდუქტის ძიება და მაღაზიების შედარება MCP სერვერებზე
     setLastRawRequest(trimmed);
     const searchingMsgId = crypto.randomUUID();
     setMessages((prev) => [
@@ -283,13 +294,13 @@ export function App() {
       {
         id: searchingMsgId,
         sender: 'assistant',
-        text: '🔍 მიმდინარეობს პროდუქტის ძიება MCP კატალოგში, სპეციფიკაციების და ფასების შედარება...',
+        text: '🔍 მიმდინარეობს რეალური პროდუქტების ძიება და მაღაზიების შედარება MCP სერვერებზე (Zoommer, Alta, Elite, Extra)...',
         timestamp: nowTime(),
         status: 'INFO',
       },
     ]);
 
-    await new Promise((r) => setTimeout(r, 1800));
+    await new Promise((r) => setTimeout(r, 1500));
 
     try {
       const res = await fetch('http://localhost:8000/api/agent/search', {
@@ -311,6 +322,7 @@ export function App() {
             text: data.reply_ka,
             timestamp: nowTime(),
             status: 'INFO',
+            product: data.product,
             quick_replies: ['დიახ, შევიძინოთ', 'არა, სხვა მოვძებნოთ'],
           },
         ]);
@@ -338,36 +350,6 @@ export function App() {
             status: 'BLOCK',
           })
       );
-    }
-  };
-
-  const handleEmailDecision = async (txId: string, approved: boolean) => {
-    try {
-      const res = await fetch('http://localhost:8000/api/hitl/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tx_id: txId, approved }),
-      });
-      if (res.ok && activePendingTx) {
-        if (approved) {
-          setSpentToday((prev) => prev + activePendingTx.amount);
-        }
-        setMessages((prev) =>
-          prev.map((m) =>
-            m.tx_id === txId
-              ? { ...m, resolution: approved ? 'APPROVED' : 'CANCELLED', requires_email_confirm: false }
-              : m
-          )
-        );
-        setHistory((prev) =>
-          prev.map((entry) =>
-            entry.id === txId ? { ...entry, status: approved ? 'APPROVED' : 'BLOCKED' } : entry
-          )
-        );
-        setActivePendingTx(null);
-      }
-    } catch {
-      // Ignore
     }
   };
 
@@ -442,7 +424,6 @@ export function App() {
             messages={messages}
             onStartConversation={handleStartConversation}
             onSendMessage={handleSendMessage}
-            onEmailDecision={handleEmailDecision}
             onResetSession={() => {
               setMessages([]);
               setSelectedProduct(null);

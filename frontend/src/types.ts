@@ -1,10 +1,16 @@
 export interface Product {
   id: string;
   name: string;
-  name_en?: string;
+  brand?: string;
   category: string;
   price_gel: number;
+  rating?: number;
   merchant: string;
+  warranty?: string;
+  delivery?: string;
+  image_url?: string;
+  specs?: Record<string, string>;
+  description?: string;
 }
 
 export interface BudgetSettings {
@@ -20,12 +26,6 @@ export type ConversationStage =
   | 'AWAITING_PRODUCT'
   | 'AWAITING_CLARIFICATION'
   | 'READY';
-
-export interface PendingOrderDraft {
-  item_name: string;
-  price_gel: number;
-  specs?: string;
-}
 
 export interface ChatMessage {
   id: string;
