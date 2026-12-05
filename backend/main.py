@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import uuid
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -15,20 +16,21 @@ from google.genai import types
 from pydantic import BaseModel
 from supabase import Client, create_client
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 MCP_URL = "http://127.0.0.1:8001"
 FIREWALL_URL = "http://127.0.0.1:8002"
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-SUPABASE_URL = os.getenv("SUPABASE_URL", "")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
-TBC_CLIENT_ID = os.getenv("TBC_CLIENT_ID", "")
-TBC_CLIENT_SECRET = os.getenv("TBC_CLIENT_SECRET", "")
-TBC_API_KEY = os.getenv("TBC_API_KEY", "")
-TBC_SANDBOX_BASE_URL = os.getenv("TBC_SANDBOX_BASE_URL", "https://api.tbcbank.ge/v1/tpay")
-ORCHESTRATOR_PUBLIC_URL = os.getenv("ORCHESTRATOR_PUBLIC_URL", "http://localhost:8000")
+TBC_CLIENT_ID = os.getenv("TBC_CLIENT_ID", "").strip()
+TBC_CLIENT_SECRET = os.getenv("TBC_CLIENT_SECRET", "").strip()
+TBC_API_KEY = os.getenv("TBC_API_KEY", "").strip()
+TBC_SANDBOX_BASE_URL = os.getenv("TBC_SANDBOX_BASE_URL", "https://api.tbcbank.ge/v1/tpay").strip()
+ORCHESTRATOR_PUBLIC_URL = os.getenv("ORCHESTRATOR_PUBLIC_URL", "http://localhost:8000").strip()
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 supabase: Optional[Client] = (
@@ -37,7 +39,7 @@ supabase: Optional[Client] = (
     else None
 )
 
-app = FastAPI(title="GE-Guard Pay v2.0 Orchestrator (Live MCP + AP2 + TBC Sandbox)", version="2.0")
+app = FastAPI(title="GE-Guard Pay v2.0 Orchestrator", version="2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -165,48 +167,29 @@ async def update_mandate(body: MandateUpdateBody):
     return data["mandate"]
 
 
-def map_user_query_to_search_term(msg: str) -> str:
-    lower = msg.lower()
-    if "iphone" in lower:
-        return "iphone 15"
-    if "samsung" in lower or "galaxy" in lower:
-        return "samsung"
-    if any(k in lower for k in ["macbook", "ლეპტოპ", "laptop", "ნოუთბუქ"]):
-        return "laptop"
-    if any(k in lower for k in ["airpods", "ყურსასმენ", "headphone"]):
-        return "headphone"
-    if "apple watch" in lower or "საათ" in lower and "ultra pro" not in lower:
-        return "apple watch"
-    if "ultra pro" in lower or "injection" in lower:
-        return "injection"
-    return msg
-
-
 @app.post("/api/agent/search")
 async def agent_search_and_compare(body: SearchRecommendBody):
     msg = body.message.strip()
     lower = msg.lower()
 
-    # ანტი-ჰალუცინაცია: არარსებული სპეციფიკაციის უარყოფა
-    if "iphone 15" in lower and ("16gb" in lower or "16 gb" in lower):
+    if ("iphone 15" in lower or "iphone 14" in lower) and ("16gb" in lower or "16 gb" in lower):
         return {
             "found": False,
             "product": None,
             "reply_ka": (
-                "MCP კატალოგებში გადამოწმების შედეგად: Apple iPhone 15 მოდელი 16GB RAM-ით არ არსებობს "
-                "(ოფიციალურად აქვს 6GB RAM). ხელმისაწვდომია რეალური „Apple iPhone 15 128GB Black“ (Zoommer — 480 ₾). გსურთ მისი შეძენა?"
+                "MCP კატალოგებში გადამოწმების შედეგად: აღნიშნული iPhone მოდელი 16GB RAM-ით არ არსებობს "
+                "(ოფიციალურად აქვს 6GB RAM). ხელმისაწვდომია რეალური 6GB RAM ვერსიები."
             ),
         }
 
-    search_term = map_user_query_to_search_term(msg)
     async with httpx.AsyncClient(timeout=5.0) as client:
-        offers = (await client.get(f"{MCP_URL}/tools/compare", params={"q": search_term})).json()
+        offers = (await client.get(f"{MCP_URL}/tools/compare", params={"q": msg})).json()
 
     if not offers:
         return {
             "found": False,
             "product": None,
-            "reply_ka": f"მოთხოვნაზე „{msg}“ პროდუქტი ვერ მოიძებნა. სცადეთ: iPhone 15, Samsung Galaxy S24, MacBook Pro, AirPods Max ან ნებისმიერი ინგლისური პროდუქტი (მაგ: headphones, watch, shoes).",
+            "reply_ka": f"მოთხოვნაზე „{msg}“ ზუსტად შესაბამისი პროდუქტი ვერ მოიძებნა. სხვა მოდელს არ შემოგთავაზებთ — სცადეთ ზუსტი დასახელება (მაგ: iPhone 14, iPhone 15, Samsung Galaxy S24, Apple AirPods Max).",
         }
 
     best = offers[0]
@@ -225,7 +208,7 @@ async def agent_search_and_compare(body: SearchRecommendBody):
     )
 
     reply_ka = (
-        f"MCP სერვერებზე მოიძებნა რეალური პროდუქტი და შედარდა {len(offers)} მაღაზია:\n\n"
+        f"MCP სერვერებზე მოიძებნა ზუსტი მოდელი და შედარდა {len(offers)} მაღაზია:\n\n"
         + "\n".join(comparison_lines)
         + f"\n\n✅ არჩეული მოდელი: {best['name']} ({best['merchant']} — {best['price_gel']:.0f} ₾)\n"
         + (f"📋 მონაცემები: {specs_str}\n" if specs_str else "")
@@ -309,43 +292,48 @@ async def poll_tx_status(tx_id: str):
 @app.get("/api/hitl/email-confirm/{raw_token}", response_class=HTMLResponse)
 async def email_magic_link_click(raw_token: str, action: str = Query("approve")):
     approved = action != "reject"
-    async with httpx.AsyncClient(timeout=4.0) as client:
-        r = await client.post(
-            f"{FIREWALL_URL}/confirm-email",
-            json={"raw_token": raw_token, "approved": approved},
-        )
-        if r.status_code != 200:
-            detail = r.json().get("detail", "დადასტურების ბმული არავალიდურია ან ვადაგასულია")
-            return (
-                f"<div style='font-family:sans-serif;padding:40px;max-width:480px;margin:40px auto;border:1px solid #fecdd3;border-radius:16px;background:#fff1f2'>"
-                f"<h2 style='color:#e11d48'>❌ გადახდა დაბლოკილია / უარყოფილია</h2>"
-                f"<p style='color:#881337'>{detail}</p>"
-                f"<p style='font-size:13px;color:#64748b'>დაუბრუნდით GE-Guard Pay-ს ჩატს — სტატუსი განახლებულია.</p>"
-                f"</div>"
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.post(
+                f"{FIREWALL_URL}/confirm-email",
+                json={"raw_token": raw_token, "approved": approved},
             )
-        res = r.json()
+            if r.status_code != 200:
+                detail = r.json().get("detail", "დადასტურების ბმული არავალიდურია ან ვადაგასულია")
+                return f"""
+                <html><body style="font-family:sans-serif;background:#f8fafc;padding:40px;">
+                <div style="max-width:480px;margin:40px auto;border:1px solid #fecdd3;border-radius:16px;background:#fff1f2;padding:32px;text-align:center;">
+                  <h2 style="color:#e11d48;margin-top:0;">❌ გადახდა დაბლოკილია / ვადაგასულია</h2>
+                  <p style="color:#881337;font-size:15px;">{detail}</p>
+                  <p style="font-size:13px;color:#64748b;margin-top:20px;">დაუბრუნდით GE-Guard Pay-ს ჩატს — სტატუსი განახლებულია.</p>
+                </div></body></html>
+                """
+            res = r.json()
+    except Exception as exc:
+        return f"<h3>სერვერის შეცდომა: {exc}</h3>"
 
     if res["status"] == "REJECTED":
-        return (
-            f"<div style='font-family:sans-serif;padding:40px;max-width:480px;margin:40px auto;border:1px solid #fecdd3;border-radius:16px;background:#fff1f2'>"
-            f"<h2 style='color:#e11d48'>❌ გაუქმებულია მომხმარებლის მიერ</h2>"
-            f"<p>პროდუქტი: <b>{res['item_name']}</b></p>"
-            f"<p style='font-size:13px;color:#64748b'>ოპერაცია ჩაიწერა SHA-256 აუდიტში და ჩატში აისახა.</p>"
-            f"</div>"
-        )
+        return f"""
+        <html><body style="font-family:sans-serif;background:#f8fafc;padding:40px;">
+        <div style="max-width:480px;margin:40px auto;border:1px solid #fecdd3;border-radius:16px;background:#fff1f2;padding:32px;text-align:center;">
+          <h2 style="color:#e11d48;margin-top:0;">❌ შეკვეთა გაუქმებულია მომხმარებლის მიერ</h2>
+          <p style="font-size:15px;color:#1e293b;">პროდუქტი: <b>{res['item_name']}</b></p>
+          <p style="font-size:13px;color:#64748b;margin-top:16px;">ოპერაცია ჩაიწერა SHA-256 აუდიტში და ჩატბოტმა მიიღო უარყოფის პასუხი.</p>
+        </div></body></html>
+        """
 
     gw = await execute_tbc_sandbox_payment(
         res["tx_id"], res["amount_gel"], res["item_name"], res["payment_auth_token"]
     )
-    return (
-        f"<div style='font-family:sans-serif;padding:40px;max-width:480px;margin:40px auto;border:1px solid #a7f3d0;border-radius:16px;background:#ecfdf5'>"
-        f"<h2 style='color:#059669'>✅ ტოკენი დადასტურებულია • TBC Sandbox გადახდა შესრულდა!</h2>"
-        f"<p>პროდუქტი: <b>{res['item_name']}</b></p>"
-        f"<p>თანხა: <b>{res['amount_gel']:.2f} ₾</b> ({gw['provider']})</p>"
-        f"<p>TBC Payment ID: <code>{gw['payment_id']}</code></p>"
-        f"<p style='font-size:13px;color:#065f46'>დაუბრუნდით GE-Guard Pay-ს ფანჯარას — ჩატში ავტომატურად აისახა შეძენა.</p>"
-        f"</div>"
-    )
+    return f"""
+    <html><body style="font-family:sans-serif;background:#f8fafc;padding:40px;">
+    <div style="max-width:480px;margin:40px auto;border:1px solid #a7f3d0;border-radius:16px;background:#ecfdf5;padding:32px;text-align:center;">
+      <h2 style="color:#059669;margin-top:0;">✅ ტოკენი დადასტურებულია!</h2>
+      <p style="font-size:16px;color:#065f46;"><b>{res['item_name']}</b> — შეძენა დადასტურდა ({res['amount_gel']:.2f} ₾)</p>
+      <p style="font-size:13px;color:#047857;">გადახდის პროვაიდერი: <b>{gw['provider']}</b> • ID: <code>{gw['payment_id']}</code></p>
+      <p style="font-size:13px;color:#64748b;margin-top:20px;">დაუბრუნდით GE-Guard Pay-ს ფანჯარას — AI ჩატბოტმა უკვე დაგიბრუნათ პასუხი!</p>
+    </div></body></html>
+    """
 
 
 @app.post("/api/gateway/callback")
