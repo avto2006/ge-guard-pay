@@ -20,7 +20,34 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 HMAC_SECRET = os.getenv("MANDATE_HMAC_SECRET", "ge_guard_super_secret_hmac_2026").encode()
-ORCHESTRATOR_PUBLIC_URL = os.getenv("ORCHESTRATOR_PUBLIC_URL", "http://localhost:8000")
+
+
+def get_public_base_url() -> str:
+    load_dotenv(dotenv_path=ENV_PATH, override=True)
+    pub_url = os.getenv("ORCHESTRATOR_PUBLIC_URL", "").strip()
+    allow_tunnel = os.getenv("ALLOW_TUNNEL_LINKS", "false").strip().lower() == "true"
+
+    is_tunnel = bool(pub_url and ("loca.lt" in pub_url.lower() or "localtunnel" in pub_url.lower()))
+
+    if pub_url and not (is_tunnel and not allow_tunnel):
+        return pub_url.rstrip("/")
+
+    try:
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(1)
+        s.connect(("8.8.8.8", 80))
+        local_ip = s.getsockname()[0]
+        s.close()
+        if local_ip:
+            return f"http://{local_ip}:8000"
+    except Exception:
+        pass
+
+    return "http://127.0.0.1:8000"
+
+
+ORCHESTRATOR_PUBLIC_URL = get_public_base_url()
 EMAIL_TTL_MINUTES = int(os.getenv("EMAIL_TOKEN_TTL_MINUTES", "10"))
 PAYMENT_TTL_SECONDS = int(os.getenv("PAYMENT_TOKEN_TTL_SECONDS", "60"))
 
@@ -237,8 +264,9 @@ def evaluate_cart_mandate(req: CartEvalRequest):
     token_hash = hashlib.sha256(raw_email_token.encode()).hexdigest()
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=EMAIL_TTL_MINUTES)
 
-    approve_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=approve"
-    reject_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=reject"
+    base_url = get_public_base_url()
+    approve_url = f"{base_url}/api/hitl/email-confirm/{raw_email_token}?action=approve"
+    reject_url = f"{base_url}/api/hitl/email-confirm/{raw_email_token}?action=reject"
 
     plain_body = (
         f"GE-Guard Pay — გადახდის დადასტურება\n"
