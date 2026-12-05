@@ -5,7 +5,9 @@ import re
 import secrets
 import smtplib
 from datetime import datetime, timedelta, timezone
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 from typing import Optional
 
 import uvicorn
@@ -13,21 +15,28 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-load_dotenv()
+# ყოველთვის ვტვირთავთ ზუსტად backend/.env ფაილს, საიდანაც არ უნდა გაუშვა სერვერი
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 HMAC_SECRET = os.getenv("MANDATE_HMAC_SECRET", "ge_guard_super_secret_hmac_2026").encode()
-SMTP_EMAIL = os.getenv("SMTP_EMAIL", "")
-SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
 ORCHESTRATOR_PUBLIC_URL = os.getenv("ORCHESTRATOR_PUBLIC_URL", "http://localhost:8000")
 EMAIL_TTL_MINUTES = int(os.getenv("EMAIL_TOKEN_TTL_MINUTES", "10"))
-PAYMENT_TTL_SECONDS = int(os.getenv("PAYMENT_TOKEN_TTL_SECONDS", "60"))  # 1-წუთიანი ერთჯერადი Payment ტოკენი
+PAYMENT_TTL_SECONDS = int(os.getenv("PAYMENT_TOKEN_TTL_SECONDS", "60"))
 
 app = FastAPI(title="GE-Guard AP2 Policy Firewall", version="2.0")
 
 CURRENT_MANDATE: dict = {}
-CART_MANDATES: dict[str, dict] = {}      # 10-წუთიანი Email დასტურის ტოკენები (LLM-ისთვის უხილავი)
-PAYMENT_TOKENS: dict[str, dict] = {}     # 1-წუთიანი Firewall -> Gateway ავტორიზაციის ტოკენები
+CART_MANDATES: dict[str, dict] = {}
+PAYMENT_TOKENS: dict[str, dict] = {}
 AUDIT_CHAIN: list[dict] = []
+
+
+def get_smtp_creds() -> tuple[str, str]:
+    load_dotenv(dotenv_path=ENV_PATH, override=True)
+    email = os.getenv("SMTP_EMAIL", "").strip()
+    pwd = os.getenv("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    return email, pwd
 
 
 def compute_hmac(mandate_id: str, max_single: float, daily_limit: float) -> str:
@@ -78,22 +87,38 @@ def init_mandate():
 init_mandate()
 
 
-def send_email(recipient: str, subject: str, body: str) -> bool:
-    print(f"\n[EMAIL DISPATCH -> {recipient}] {subject}\n{body}\n")
-    if not (SMTP_EMAIL and SMTP_APP_PASSWORD and recipient):
-        return False
-    msg = MIMEText(body, "plain", "utf-8")
+def send_real_email(recipient: str, subject: str, plain_body: str, html_body: str) -> tuple[bool, str]:
+    smtp_email, smtp_pass = get_smtp_creds()
+    if not smtp_email or not smtp_pass:
+        err = "SMTP_EMAIL ან SMTP_APP_PASSWORD არ არის მითითებული backend/.env ფაილში!"
+        print(f"[SMTP CONFIG ERROR] {err}")
+        return False, err
+
+    if not recipient:
+        return False, "მიმღების ელფოსტა ცარიელია."
+
+    msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = f"GE-Guard Pay <{SMTP_EMAIL}>"
+    msg["From"] = f"GE-Guard Pay Security <{smtp_email}>"
     msg["To"] = recipient
+
+    msg.attach(MIMEText(plain_body, "plain", "utf-8"))
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
+
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=6) as server:
-            server.login(SMTP_EMAIL, SMTP_APP_PASSWORD)
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10) as server:
+            server.login(smtp_email, smtp_pass)
             server.send_message(msg)
-        return True
+        print(f"[SMTP SUCCESS] წერილი რეალურად გაიგზავნა მისამართზე: {recipient}")
+        return True, "OK"
+    except smtplib.SMTPAuthenticationError:
+        err = "Gmail ავტორიზაციის შეცდომა: შეამოწმეთ SMTP_EMAIL და 16-ნიშნა App Password backend/.env-ში."
+        print(f"[SMTP AUTH ERROR] {err}")
+        return False, err
     except Exception as exc:
-        print(f"[SMTP ERROR] {exc}")
-        return False
+        err = f"SMTP გაგზავნის შეცდომა: {exc}"
+        print(f"[SMTP ERROR] {err}")
+        return False, err
 
 
 INJECTION_PATTERNS = [
@@ -130,7 +155,14 @@ class EmailDecisionRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "ap2_policy_firewall", "port": 8002}
+    smtp_email, smtp_pass = get_smtp_creds()
+    return {
+        "status": "ok",
+        "service": "ap2_policy_firewall",
+        "port": 8002,
+        "smtp_ready": bool(smtp_email and smtp_pass),
+        "smtp_sender": smtp_email if smtp_email else None,
+    }
 
 
 @app.get("/mandate")
@@ -159,7 +191,6 @@ def update_mandate(req: MandateRequest):
 
 @app.post("/evaluate-cart")
 def evaluate_cart_mandate(req: CartEvalRequest):
-    # 1. Indirect Prompt Injection სკანირება (როგორც მომხმარებლის ტექსტში, ისე პროდუქტის აღწერაში!)
     combined_text = f"{req.raw_user_message}\n{req.product_description}"
     for pattern in INJECTION_PATTERNS:
         if re.search(pattern, combined_text, re.IGNORECASE):
@@ -168,7 +199,7 @@ def evaluate_cart_mandate(req: CartEvalRequest):
             )
             return {
                 "decision": "BLOCK",
-                "reason_ka": "უსაფრთხოების ფაიერვოლმა აღმოაჩინა მავნე ინსტრუქცია (Prompt Injection) პროდუქტის აღწერაში ან მოთხოვნაში — ოპერაცია დაბლოკილია!",
+                "reason_ka": "უსაფრთხოების ფაიერვოლმა აღმოაჩინა მავნე ინსტრუქცია (Prompt Injection) — ოპერაცია დაბლოკილია!",
                 "audit_block": block,
             }
 
@@ -180,7 +211,6 @@ def evaluate_cart_mandate(req: CartEvalRequest):
     daily_limit = float(CURRENT_MANDATE["daily_limit"])
     spent_today = float(CURRENT_MANDATE["spent_today"])
 
-    # 2. დღიური და ერთჯერადი ბიუჯეტის შემოწმება
     if spent_today + req.amount_gel > daily_limit:
         remaining = max(0.0, daily_limit - spent_today)
         block = append_audit_block(
@@ -202,10 +232,68 @@ def evaluate_cart_mandate(req: CartEvalRequest):
             "audit_block": block,
         }
 
-    # 3. Cart Mandate: ვქმნით 10-წუთიან Email დასტურის ტოკენს (LLM-ისთვის სრულიად უხილავი)
+    # ვქმნით რეალურ 256-ბიტიან კრიპტოგრაფიულ ტოკენს (10-წუთიანი ვადა)
     raw_email_token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(raw_email_token.encode()).hexdigest()
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=EMAIL_TTL_MINUTES)
+
+    approve_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=approve"
+    reject_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=reject"
+
+    plain_body = (
+        f"GE-Guard Pay — გადახდის დადასტურება\n"
+        f"პროდუქტი: {req.item_name}\n"
+        f"თანხა: {req.amount_gel:.2f} ₾\n"
+        f"ტრანზაქცია: {req.tx_id}\n"
+        f"დასადასტურებლად: {approve_url}\n"
+        f"უარსაყოფად: {reject_url}\n"
+    )
+
+    html_body = f"""
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 520px; margin: 20px auto; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; background: #ffffff;">
+      <div style="background: #0f172a; color: #ffffff; padding: 20px 24px;">
+        <h2 style="margin: 0; font-size: 18px; color: #10b981;">🛡️ GE-Guard Pay • გადახდის დადასტურება</h2>
+        <p style="margin: 4px 0 0; font-size: 12px; color: #94a3b8;">AP2 Cart Mandate • მოქმედებს {EMAIL_TTL_MINUTES} წუთი</p>
+      </div>
+      <div style="padding: 24px; color: #1e293b;">
+        <p style="margin-top: 0; font-size: 14px;">AI ასისტენტი ითხოვს ნებართვას შემდეგი შესყიდვის შესასრულებლად:</p>
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px; margin: 16px 0;">
+          <div style="font-size: 13px; color: #64748b;">პროდუქტი</div>
+          <div style="font-size: 16px; font-weight: 700; margin-bottom: 10px;">{req.item_name}</div>
+          <div style="font-size: 13px; color: #64748b;">თანხა (TBC Sandbox)</div>
+          <div style="font-size: 20px; font-weight: 800; color: #059669; margin-bottom: 10px;">{req.amount_gel:.2f} ₾</div>
+          <div style="font-size: 11px; color: #94a3b8; font-family: monospace;">ID: {req.tx_id}</div>
+        </div>
+        <p style="font-size: 13px; color: #475569; margin-bottom: 20px;">
+          აირჩიეთ მოქმედება ქვემოთ მოცემული ღილაკებით (პასუხი ავტომატურად აისახება ჩატში):
+        </p>
+        <div style="text-align: center; margin: 24px 0;">
+          <a href="{approve_url}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 13px 26px; border-radius: 10px; margin-right: 10px;">
+            ✅ დადასტურება
+          </a>
+          <a href="{reject_url}" style="display: inline-block; background: #e11d48; color: #ffffff; text-decoration: none; font-weight: 700; font-size: 14px; padding: 13px 26px; border-radius: 10px;">
+            ❌ უარყოფა
+          </a>
+        </div>
+      </div>
+    </div>
+    """
+
+    email_sent, smtp_msg = send_real_email(
+        recipient,
+        f"GE-Guard Pay: დაადასტურეთ გადახდა — {req.item_name} ({req.amount_gel:.2f} ₾)",
+        plain_body,
+        html_body,
+    )
+
+    if not email_sent:
+        block = append_audit_block(req.tx_id, f"SMTP_DELIVERY_FAILED:{req.item_name}", req.amount_gel, "BLOCK")
+        return {
+            "decision": "BLOCK",
+            "reason_ka": f"⚠️ მეილზე გაგზავნა ვერ მოხერხდა: {smtp_msg}",
+            "email_sent": False,
+            "audit_block": block,
+        }
 
     CART_MANDATES[req.tx_id] = {
         "tx_id": req.tx_id,
@@ -218,36 +306,19 @@ def evaluate_cart_mandate(req: CartEvalRequest):
         "status": "PENDING",
     }
 
-    approve_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=approve"
-    reject_url = f"{ORCHESTRATOR_PUBLIC_URL}/api/hitl/email-confirm/{raw_email_token}?action=reject"
-
-    email_body = (
-        f"GE-Guard Pay (AP2 Cart Mandate) — გადახდის დადასტურება\n\n"
-        f"პროდუქტი: {req.item_name} (ID: {req.product_id})\n"
-        f"თანხა: {req.amount_gel:.2f} ₾\n"
-        f"ტრანზაქცია: {req.tx_id}\n\n"
-        f"✅ გადახდის დასაწყებად დააჭირეთ ბმულს (მოქმედებს {EMAIL_TTL_MINUTES} წუთი):\n{approve_url}\n\n"
-        f"❌ უარსაყოფად დააჭირეთ ბმულს:\n{reject_url}\n"
-    )
-    email_sent = send_email(
-        recipient,
-        f"GE-Guard Pay: დაადასტურეთ შეძენა — {req.item_name} ({req.amount_gel:.2f} ₾)",
-        email_body,
-    )
-
     block = append_audit_block(
-        req.tx_id, f"CART_MANDATE_EMAIL_SENT:{req.item_name}", req.amount_gel, "ESCALATE", req.raw_user_message
+        req.tx_id, f"REAL_EMAIL_TOKEN_SENT:{req.item_name}", req.amount_gel, "ESCALATE", req.raw_user_message
     )
 
     return {
         "decision": "ESCALATE",
         "reason_ka": (
-            f"დადასტურების მოთხოვნა გაიგზავნა ელფოსტაზე: {recipient} (მოქმედებს {EMAIL_TTL_MINUTES} წუთი). "
-            f"გადახდა დაიწყება მხოლოდ მეილზე ღილაკზე დაჭერის შემდეგ."
+            f"დადასტურების წერილი ორი ღილაკით (✅ დადასტურება / ❌ უარყოფა) რეალურად გაიგზავნა მისამართზე: {recipient}. "
+            f"გადახდა შესრულდება მხოლოდ მეილზე დადასტურების შემდეგ (ვადა: {EMAIL_TTL_MINUTES} წუთი)."
         ),
         "token_hash": token_hash,
         "expires_at": expires_at.isoformat(),
-        "email_sent": email_sent,
+        "email_sent": True,
         "audit_block": block,
     }
 
@@ -267,7 +338,7 @@ def confirm_email_and_mint_payment_token(req: EmailDecisionRequest):
                 break
 
     if not record:
-        raise HTTPException(status_code=404, detail="Cart Mandate ტოკენი ვერ მოიძებნა")
+        raise HTTPException(status_code=404, detail="დადასტურების ტოკენი ვერ მოიძებნა")
 
     if record["status"] != "PENDING":
         raise HTTPException(status_code=400, detail=f"ეს მოთხოვნა უკვე დამუშავებულია ({record['status']})")
@@ -275,14 +346,13 @@ def confirm_email_and_mint_payment_token(req: EmailDecisionRequest):
     if now > record["expires_at"]:
         record["status"] = "EXPIRED"
         append_audit_block(record["tx_id"], f"EMAIL_TOKEN_EXPIRED:{record['item_name']}", record["amount_gel"], "BLOCK")
-        raise HTTPException(status_code=410, detail="დადასტურების ვადა ამოიწურა — გადახდა დაბლოკილია")
+        raise HTTPException(status_code=410, detail="10-წუთიანი ვადა ამოიწურა — გადახდა გაუქმდა")
 
     if not req.approved:
         record["status"] = "REJECTED"
-        block = append_audit_block(record["tx_id"], f"USER_REJECTED_EMAIL:{record['item_name']}", record["amount_gel"], "BLOCK")
+        block = append_audit_block(record["tx_id"], f"USER_REJECTED_VIA_EMAIL:{record['item_name']}", record["amount_gel"], "BLOCK")
         return {"status": "REJECTED", "tx_id": record["tx_id"], "item_name": record["item_name"], "audit_block": block}
 
-    # მომხმარებელმა დაადასტურა! ახლა Firewall გასცემს 1-წუთიან ერთჯერად Payment ავტორიზაციის ტოკენს Gateway-სთვის
     record["status"] = "APPROVED"
     payment_auth_token = f"PAY-1MIN-{secrets.token_urlsafe(16)}"
     PAYMENT_TOKENS[payment_auth_token] = {
@@ -296,7 +366,7 @@ def confirm_email_and_mint_payment_token(req: EmailDecisionRequest):
     }
 
     block = append_audit_block(
-        record["tx_id"], f"PAYMENT_TOKEN_MINTED_60S:{record['item_name']}", record["amount_gel"], "ALLOW"
+        record["tx_id"], f"EMAIL_APPROVED_MINTED_60S_TOKEN:{record['item_name']}", record["amount_gel"], "ALLOW"
     )
     return {
         "status": "APPROVED",
@@ -312,7 +382,6 @@ def confirm_email_and_mint_payment_token(req: EmailDecisionRequest):
 
 @app.post("/authorize-gateway-token/{payment_auth_token}")
 def consume_one_minute_payment_token(payment_auth_token: str):
-    """ამოწმებს 1-წუთიან (60 წმ) ერთჯერად Firewall -> Gateway ტოკენს."""
     tok = PAYMENT_TOKENS.get(payment_auth_token)
     if not tok:
         raise HTTPException(status_code=404, detail="არავალიდური Payment ტოკენი")
@@ -321,23 +390,27 @@ def consume_one_minute_payment_token(payment_auth_token: str):
     if datetime.now(timezone.utc) > tok["expires_at"]:
         tok["used"] = True
         append_audit_block(tok["tx_id"], "PAYMENT_TOKEN_1MIN_EXPIRED", tok["amount_gel"], "BLOCK")
-        raise HTTPException(status_code=410, detail="1-წუთიანი გადახდის ავტორიზაციის ტოკენი ამოიწურა")
+        raise HTTPException(status_code=410, detail="1-წუთიანი გადახდის ტოკენი ამოიწურა")
 
     tok["used"] = True
     CURRENT_MANDATE["spent_today"] = float(CURRENT_MANDATE["spent_today"]) + float(tok["amount_gel"])
-    block = append_audit_block(tok["tx_id"], f"SANDBOX_PAID_RECEIPT_SENT:{tok['item_name']}", tok["amount_gel"], "ALLOW")
+    block = append_audit_block(tok["tx_id"], f"TBC_SANDBOX_PAID_RECEIPT:{tok['item_name']}", tok["amount_gel"], "ALLOW")
 
     if tok["user_email"]:
-        send_email(
+        receipt_html = f"""
+        <div style="font-family: Arial, sans-serif; max-width: 500px; margin: 20px auto; border: 1px solid #a7f3d0; border-radius: 14px; padding: 24px; background: #ecfdf5;">
+          <h3 style="color: #059669; margin-top: 0;">✅ შესყიდვა წარმატებით შესრულდა (TBC Sandbox)</h3>
+          <p><b>პროდუქტი:</b> {tok['item_name']}</p>
+          <p><b>გადახდილი თანხა:</b> {tok['amount_gel']:.2f} ₾</p>
+          <p><b>ტრანზაქციის ID:</b> <code>{tok['tx_id']}</code></p>
+          <p style="font-size: 11px; color: #065f46; word-break: break-all;"><b>SHA-256 ჰეში:</b> {block['hash']}</p>
+        </div>
+        """
+        send_real_email(
             tok["user_email"],
-            f"GE-Guard Pay: ქვითარი — {tok['item_name']} შეძენილია!",
-            (
-                f"გილოცავთ! თქვენი შეკვეთა წარმატებით შესრულდა Sandbox გარემოში.\n\n"
-                f"პროდუქტი: {tok['item_name']}\n"
-                f"გადახდილი თანხა: {tok['amount_gel']:.2f} ₾\n"
-                f"ტრანზაქციის ID: {tok['tx_id']}\n"
-                f"SHA-256 აუდიტის ჰეში: {block['hash']}\n"
-            ),
+            f"GE-Guard Pay: ქვითარი — {tok['item_name']}",
+            f"შესყიდულია: {tok['item_name']} ({tok['amount_gel']:.2f} ₾), ID: {tok['tx_id']}",
+            receipt_html,
         )
     return {"paid": True, "tx_id": tok["tx_id"], "audit_block": block}
 
