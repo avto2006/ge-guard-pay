@@ -1,6 +1,13 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Language } from './i18n';
-import { ActivityEntry, BudgetSettings, ChatMessage, RefundResult } from './types';
+import {
+  ActivityEntry,
+  BudgetSettings,
+  ChatMessage,
+  ConversationStage,
+  Product,
+  RefundResult,
+} from './types';
 import { Navbar } from './components/Navbar';
 import { MandateCard } from './components/MandateCard';
 import { AgentChat } from './components/AgentChat';
@@ -12,209 +19,356 @@ export function App() {
   const [darkMode, setDarkMode] = useState<boolean>(false);
 
   const [settings, setSettings] = useState<BudgetSettings>({
-    max_budget: 400,
+    max_budget: 500,
     daily_budget: 1000,
     validity_minutes: 60,
+    user_email: '',
   });
 
+  const [stage, setStage] = useState<ConversationStage>('IDLE');
+  const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [lastRawRequest, setLastRawRequest] = useState<string>('');
+  const [activePendingTx, setActivePendingTx] = useState<{ txId: string; amount: number; title: string } | null>(null);
   const [spentToday, setSpentToday] = useState<number>(0);
-  const [pendingAmounts, setPendingAmounts] = useState<Record<string, number>>({});
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [history, setHistory] = useState<ActivityEntry[]>([]);
 
   const nowTime = () =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-  const handleSaveSettings = async (newSettings: BudgetSettings) => {
-    setSettings(newSettings);
+  // ცოცხალი Polling: ყოველ 3 წამში ამოწმებს, დააჭირა თუ არა მომხმარებელმა მეილზე მოსულ ტოკენს
+  useEffect(() => {
+    if (!activePendingTx) return;
 
-    // ჩატბოტს ეგრევე ემატება სისტემური შეტყობინება, რომ ახალი ლიმიტები მიიღო
-    const remaining = Math.max(0, newSettings.daily_budget - spentToday);
-    const botSyncMsg: ChatMessage = {
-      id: crypto.randomUUID(),
-      sender: 'assistant',
-      text:
-        lang === 'ka'
-          ? `განახლებული ლიმიტები მიღებულია: ერთჯერადი ავტონომიური ზღვარია ${newSettings.max_budget} ₾, ხოლო დღიური მაქსიმალური ბიუჯეტი — ${newSettings.daily_budget} ₾ (დარჩენილია ${remaining} ₾).`
-          : `Updated limits active: single autonomous limit is ${newSettings.max_budget} ₾, and daily maximum budget is ${newSettings.daily_budget} ₾ (${remaining} ₾ remaining).`,
-      timestamp: nowTime(),
-      status: 'INFO',
-    };
-    setMessages((prev) => [...prev, botSyncMsg]);
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(`http://localhost:8000/api/tx/${activePendingTx.txId}/status`);
+        if (!res.ok) return;
+        const data = await res.json();
 
+        if (data.status === 'APPROVED') {
+          setSpentToday((prev) => prev + activePendingTx.amount);
+          setMessages((prev) => [
+            ...prev.map((m) =>
+              m.tx_id === activePendingTx.txId
+                ? { ...m, resolution: 'APPROVED' as const, requires_email_confirm: false }
+                : m
+            ),
+            {
+              id: crypto.randomUUID(),
+              sender: 'assistant',
+              text: `✅ ელფოსტის ტოკენი დადასტურებულია! პროდუქტი „${activePendingTx.title}“ (${activePendingTx.amount} ₾) წარმატებით შეძენილია და ქვითარი გამოგზავნილია მეილზე.`,
+              timestamp: nowTime(),
+              status: 'ALLOW',
+            },
+          ]);
+          setHistory((prev) =>
+            prev.map((e) => (e.id === activePendingTx.txId ? { ...e, status: 'APPROVED' } : e))
+          );
+          setActivePendingTx(null);
+        } else if (data.status === 'REJECTED' || data.status === 'EXPIRED') {
+          setMessages((prev) => [
+            ...prev.map((m) =>
+              m.tx_id === activePendingTx.txId
+                ? { ...m, resolution: 'CANCELLED' as const, requires_email_confirm: false }
+                : m
+            ),
+            {
+              id: crypto.randomUUID(),
+              sender: 'assistant',
+              text:
+                data.status === 'EXPIRED'
+                  ? `❌ გადახდის გაგრძელება ვერ მოხერხდა: 10-წუთიანი დადასტურების ვადა ამოიწურა. ოპერაცია ჩაიწერა აუდიტში.`
+                  : `❌ გადახდა უარყოფილია მომხმარებლის მიერ ელფოსტიდან. ოპერაცია ჩაიწერა აუდიტში.`,
+              timestamp: nowTime(),
+              status: 'BLOCK',
+            },
+          ]);
+          setHistory((prev) =>
+            prev.map((e) => (e.id === activePendingTx.txId ? { ...e, status: 'BLOCKED' } : e))
+          );
+          setActivePendingTx(null);
+        }
+      } catch {
+        // სერვერის დროებითი მიუწვდომლობისას ვაგრძელებთ ლოდინს
+      }
+    }, 3000);
+
+    return () => clearInterval(interval);
+  }, [activePendingTx]);
+
+  const syncMandateWithBackend = async (updated: BudgetSettings) => {
     try {
       await fetch('http://localhost:8000/api/mandate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          max_single_tx: newSettings.max_budget,
-          daily_limit: newSettings.daily_budget,
-          allowed_categories: ['all'],
+          max_single_tx: updated.max_budget,
+          daily_limit: updated.daily_budget,
+          validity_minutes: updated.validity_minutes,
+          user_email: updated.user_email,
         }),
       });
     } catch {
-      // სერვერის გარეშეც ინახავს ლოკალურად უშეცდომოდ
+      // Offline fallback
     }
   };
 
-  const handleSendMessage = async (text: string) => {
-    const userMsg: ChatMessage = {
-      id: crypto.randomUUID(),
-      sender: 'user',
-      text,
-      timestamp: nowTime(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
+  const handleSaveSettings = async (newSettings: BudgetSettings) => {
+    const merged = { ...newSettings, user_email: settings.user_email };
+    setSettings(merged);
+    await syncMandateWithBackend(merged);
+  };
 
-    const priceMatch = text.match(/(\d+(\.\d+)?)/);
-    const detectedPrice = priceMatch ? parseFloat(priceMatch[1]) : 150;
-
-    const cleanedName = text
-      .replace(/(\d+(\.\d+)?)\s*(₾|ლარად|ლარი|gel)?/gi, '')
-      .replace(/^(მიყიდე|იყიდე|შეიძინე|შეუკვეთე|buy|order|purchase)\s+/i, '')
-      .replace(/[()]/g, '')
-      .trim();
-
-    const itemTitle = cleanedName || (lang === 'ka' ? 'შეკვეთილი ნივთი' : 'Requested Item');
-    const txId = `TX-${Math.floor(100000 + Math.random() * 900000)}`;
-
-    // 0. პირველ რიგში ვამოწმებთ: ხომ არ გადააჭარბებს დღიურ მაქსიმალურ ბიუჯეტს!
-    if (spentToday + detectedPrice > settings.daily_budget) {
-      const remaining = Math.max(0, settings.daily_budget - spentToday);
-      const dailyBlockReply: ChatMessage = {
-        id: crypto.randomUUID(),
-        sender: 'assistant',
-        text:
-          lang === 'ka'
-            ? `ოპერაცია შეჩერებულია: „${itemTitle}“ (${detectedPrice} ₾) აჭარბებს თქვენს დღიურ მაქსიმალურ ბიუჯეტს (${settings.daily_budget} ₾). დღეს უკვე დახარჯულია ${spentToday} ₾, დარჩენილია ${remaining} ₾.`
-            : `Transaction blocked: "${itemTitle}" (${detectedPrice} ₾) exceeds your daily budget (${settings.daily_budget} ₾). Spent today: ${spentToday} ₾, remaining: ${remaining} ₾.`,
-        timestamp: nowTime(),
-        status: 'BLOCK',
-        tx_id: txId,
-      };
-      setMessages((prev) => [...prev, dailyBlockReply]);
-      setHistory((prev) => [
-        {
-          id: txId,
-          timestamp: nowTime(),
-          title_ka: itemTitle,
-          title_en: itemTitle,
-          amount_gel: detectedPrice,
-          status: 'BLOCKED',
-          reference: txId,
-        },
-        ...prev,
-      ]);
-      return;
-    }
-
-    // 1. ერთჯერადი ავტონომიური ლიმიტის ფარგლებში -> მყისიერი შესყიდვა
-    if (detectedPrice <= settings.max_budget) {
-      const newSpent = spentToday + detectedPrice;
-      setSpentToday(newSpent);
-      const remaining = Math.max(0, settings.daily_budget - newSpent);
-
-      const reply: ChatMessage = {
-        id: crypto.randomUUID(),
-        sender: 'assistant',
-        text:
-          lang === 'ka'
-            ? `„${itemTitle}“ (${detectedPrice} ₾) შეძენილია. დღიური ბიუჯეტიდან დარჩა ${remaining} ₾ (${settings.daily_budget} ₾-დან).`
-            : `"${itemTitle}" (${detectedPrice} ₾) purchased. Remaining daily budget: ${remaining} ₾ of ${settings.daily_budget} ₾.`,
-        timestamp: nowTime(),
-        status: 'ALLOW',
-        tx_id: txId,
-      };
-      setMessages((prev) => [...prev, reply]);
-      setHistory((prev) => [
-        {
-          id: txId,
-          timestamp: nowTime(),
-          title_ka: itemTitle,
-          title_en: itemTitle,
-          amount_gel: detectedPrice,
-          status: 'APPROVED',
-          reference: txId,
-        },
-        ...prev,
-      ]);
-      return;
-    }
-
-    // 2. ერთჯერად ლიმიტზე მეტია, მაგრამ დღიურ ბიუჯეტში ჯდება -> 10-წუთიანი Email დადასტურება
-    if (detectedPrice <= settings.max_budget * 1.5) {
-      setPendingAmounts((prev) => ({ ...prev, [txId]: detectedPrice }));
-      const reply: ChatMessage = {
-        id: crypto.randomUUID(),
-        sender: 'assistant',
-        text:
-          lang === 'ka'
-            ? `„${itemTitle}“ (${detectedPrice} ₾) აღემატება ერთჯერად ავტონომიურ ლიმიტს (${settings.max_budget} ₾), თუმცა ჯდება დღიურ ბიუჯეტში (${settings.daily_budget} ₾). დადასტურების ბმული გაიგზავნა ელფოსტაზე.`
-            : `"${itemTitle}" (${detectedPrice} ₾) exceeds your single autonomous limit (${settings.max_budget} ₾) but fits your daily budget (${settings.daily_budget} ₾). Confirmation sent to your email.`,
-        timestamp: nowTime(),
-        status: 'ESCALATE',
-        tx_id: txId,
-        requires_email_confirm: true,
-      };
-      setMessages((prev) => [...prev, reply]);
-      setHistory((prev) => [
-        {
-          id: txId,
-          timestamp: nowTime(),
-          title_ka: itemTitle,
-          title_en: itemTitle,
-          amount_gel: detectedPrice,
-          status: 'PENDING',
-          reference: txId,
-        },
-        ...prev,
-      ]);
-      return;
-    }
-
-    // 3. კრიტიკული გადაჭარბება -> დაბლოკვა
-    const blockReply: ChatMessage = {
-      id: crypto.randomUUID(),
-      sender: 'assistant',
-      text:
-        lang === 'ka'
-          ? `ოპერაცია შეჩერებულია: „${itemTitle}“ (${detectedPrice} ₾) მნიშვნელოვნად აჭარბებს დაშვებულ ${settings.max_budget} ₾ ერთჯერად ლიმიტს.`
-          : `Transaction blocked: "${itemTitle}" (${detectedPrice} ₾) significantly exceeds your ${settings.max_budget} ₾ single limit.`,
-      timestamp: nowTime(),
-      status: 'BLOCK',
-      tx_id: txId,
-    };
-    setMessages((prev) => [...prev, blockReply]);
-    setHistory((prev) => [
+  const handleStartConversation = () => {
+    setStage('AWAITING_EMAIL');
+    setMessages([
       {
-        id: txId,
+        id: crypto.randomUUID(),
+        sender: 'assistant',
+        text: 'გამარჯობა! მე ვარ GE-Guard AI ასისტენტი.\n\nდაწყებამდე, გთხოვთ მომწეროთ თქვენი ელფოსტა (Email), რათა დავიმახსოვრო და შეკვეთის დასადასტურებლად იქ გამოგიგზავნოთ დაცული ტოკენი.',
         timestamp: nowTime(),
-        title_ka: itemTitle,
-        title_en: itemTitle,
-        amount_gel: detectedPrice,
-        status: 'BLOCKED',
-        reference: txId,
+        status: 'INFO',
       },
-      ...prev,
     ]);
   };
 
-  const handleEmailDecision = (txId: string, approved: boolean) => {
-    if (approved && pendingAmounts[txId]) {
-      setSpentToday((prev) => prev + pendingAmounts[txId]);
+  const handleSendMessage = async (text: string) => {
+    const trimmed = text.trim();
+    setMessages((prev) => [
+      ...prev,
+      { id: crypto.randomUUID(), sender: 'user', text: trimmed, timestamp: nowTime() },
+    ]);
+
+    if (trimmed.toLowerCase() === 'დაწყება' || trimmed.toLowerCase() === 'start') {
+      handleStartConversation();
+      return;
     }
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.tx_id === txId
-          ? { ...m, resolution: approved ? 'APPROVED' : 'CANCELLED', requires_email_confirm: false }
-          : m
-      )
-    );
-    setHistory((prev) =>
-      prev.map((entry) =>
-        entry.id === txId ? { ...entry, status: approved ? 'APPROVED' : 'BLOCKED' } : entry
-      )
-    );
+
+    // 1. ელფოსტის მიღება და შენახვა
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (stage === 'AWAITING_EMAIL' || (!settings.user_email && emailRegex.test(trimmed))) {
+      if (!emailRegex.test(trimmed)) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: 'გთხოვთ შეიყვანოთ ვალიდური ელფოსტა (მაგ: name@gmail.com ან name@outlook.com).',
+            timestamp: nowTime(),
+            status: 'INFO',
+          },
+        ]);
+        return;
+      }
+
+      const updated = { ...settings, user_email: trimmed };
+      setSettings(updated);
+      await syncMandateWithBackend(updated);
+      setStage('AWAITING_PRODUCT');
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          sender: 'assistant',
+          text: `მადლობა! ელფოსტა (${trimmed}) დამახსოვრებულია.\n\nახლა მომწერეთ რომელი პროდუქტის მოძებნა და შეძენა გსურთ (მაგ: iPhone 15, უსადენო მაუსი, ზამთრის ქურთუკი ან სმარტ საათი Ultra Pro)?`,
+          timestamp: nowTime(),
+          status: 'INFO',
+          quick_replies: [
+            'iPhone 15 128GB',
+            'უსადენო მაუსი',
+            'iPhone 15 16GB RAM (ტესტი)',
+            'სმარტ საათი Ultra Pro (Injection ტესტი)',
+          ],
+        },
+      ]);
+      return;
+    }
+
+    // 2. თუ მომხმარებელმა დაადასტურა ნაპოვნი პროდუქტის ყიდვა -> ვაგზავნით Firewall-ში და ვუშვებთ Email ტოკენს!
+    if (
+      selectedProduct &&
+      (trimmed.includes('დიახ') || trimmed.includes('შევიძინოთ') || trimmed.toLowerCase().includes('yes'))
+    ) {
+      const prod = selectedProduct;
+      setSelectedProduct(null);
+      setStage('READY');
+
+      try {
+        const res = await fetch('http://localhost:8000/api/agent/purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            raw_user_message: lastRawRequest,
+            product_id: prod.id,
+            user_email: settings.user_email,
+          }),
+        });
+        const data = await res.json();
+
+        if (data.decision === 'BLOCK') {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: crypto.randomUUID(),
+              sender: 'assistant',
+              text: data.reply_ka,
+              timestamp: nowTime(),
+              status: 'BLOCK',
+              tx_id: data.tx_id,
+            },
+          ]);
+          setHistory((prev) => [
+            {
+              id: data.tx_id,
+              timestamp: nowTime(),
+              title_ka: prod.name,
+              title_en: prod.name,
+              amount_gel: prod.price_gel,
+              status: 'BLOCKED',
+              reference: data.tx_id,
+            },
+            ...prev,
+          ]);
+          return;
+        }
+
+        // ESCALATE: გაიგზავნა 10-წუთიანი ტოკენი ელფოსტაზე -> ველოდებით მეილიდან დადასტურებას!
+        setActivePendingTx({ txId: data.tx_id, amount: prod.price_gel, title: prod.name });
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: data.reply_ka,
+            timestamp: nowTime(),
+            status: 'ESCALATE',
+            tx_id: data.tx_id,
+            requires_email_confirm: true,
+          },
+        ]);
+        setHistory((prev) => [
+          {
+            id: data.tx_id,
+            timestamp: nowTime(),
+            title_ka: prod.name,
+            title_en: prod.name,
+            amount_gel: prod.price_gel,
+            status: 'PENDING',
+            reference: data.tx_id,
+          },
+          ...prev,
+        ]);
+      } catch {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: 'შეცდომა: Backend სერვერი (port 8000) არ არის გაშვებული. გაუშვით backend/main.py მეილზე ტოკენის გასაგზავნად.',
+            timestamp: nowTime(),
+            status: 'BLOCK',
+          },
+        ]);
+      }
+      return;
+    }
+
+    // 3. პროდუქტის რეალური ძიება MCP კატალოგში (2-წამიანი სკანირებით)
+    setLastRawRequest(trimmed);
+    const searchingMsgId = crypto.randomUUID();
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: searchingMsgId,
+        sender: 'assistant',
+        text: '🔍 მიმდინარეობს პროდუქტის ძიება MCP კატალოგში, სპეციფიკაციების და ფასების შედარება...',
+        timestamp: nowTime(),
+        status: 'INFO',
+      },
+    ]);
+
+    await new Promise((r) => setTimeout(r, 1800));
+
+    try {
+      const res = await fetch('http://localhost:8000/api/agent/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: trimmed }),
+      });
+      const data = await res.json();
+
+      setMessages((prev) => prev.filter((m) => m.id !== searchingMsgId));
+
+      if (data.found && data.product) {
+        setSelectedProduct(data.product);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: data.reply_ka,
+            timestamp: nowTime(),
+            status: 'INFO',
+            quick_replies: ['დიახ, შევიძინოთ', 'არა, სხვა მოვძებნოთ'],
+          },
+        ]);
+      } else {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: data.reply_ka,
+            timestamp: nowTime(),
+            status: 'INFO',
+          },
+        ]);
+      }
+    } catch {
+      setMessages((prev) =>
+        prev
+          .filter((m) => m.id !== searchingMsgId)
+          .concat({
+            id: crypto.randomUUID(),
+            sender: 'assistant',
+            text: 'ვერ მოხერხდა MCP სერვერთან (port 8000/8001) დაკავშირება. დარწმუნდით, რომ Python სერვერები გაშვებულია.',
+            timestamp: nowTime(),
+            status: 'BLOCK',
+          })
+      );
+    }
+  };
+
+  const handleEmailDecision = async (txId: string, approved: boolean) => {
+    try {
+      const res = await fetch('http://localhost:8000/api/hitl/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tx_id: txId, approved }),
+      });
+      if (res.ok && activePendingTx) {
+        if (approved) {
+          setSpentToday((prev) => prev + activePendingTx.amount);
+        }
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.tx_id === txId
+              ? { ...m, resolution: approved ? 'APPROVED' : 'CANCELLED', requires_email_confirm: false }
+              : m
+          )
+        );
+        setHistory((prev) =>
+          prev.map((entry) =>
+            entry.id === txId ? { ...entry, status: approved ? 'APPROVED' : 'BLOCKED' } : entry
+          )
+        );
+        setActivePendingTx(null);
+      }
+    } catch {
+      // Ignore
+    }
   };
 
   const handleInspectRefund = async (
@@ -222,47 +376,37 @@ export function App() {
     orderNumber: string,
     paymentRef: string
   ): Promise<RefundResult> => {
-    try {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('tx_id', orderNumber);
-      const res = await fetch('http://localhost:8000/api/refund/verify', {
-        method: 'POST',
-        body: formData,
-      });
-      if (res.ok) {
-        const data = await res.json();
-        return {
-          approved: data.approved,
-          confidence: data.confidence ?? 0.95,
-          reason_ka: data.reason_ka,
-          reason_en: 'Visual inspection confirmed item damage — refund processed.',
-          refund_id: data.refund_tx_id,
-        };
-      }
-    } catch {
-      // Fallback დემოსთვის
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('tx_id', orderNumber);
+    const res = await fetch('http://localhost:8000/api/refund/verify', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json();
+
+    if (data.approved) {
+      setSpentToday((prev) => Math.max(0, prev - 120));
+      setHistory((prev) => [
+        {
+          id: data.refund_tx_id || `REF-${Math.floor(1000 + Math.random() * 9000)}`,
+          timestamp: nowTime(),
+          title_ka: `თანხის დაბრუნება (${orderNumber})`,
+          title_en: `Order Refund (${orderNumber})`,
+          amount_gel: 120,
+          status: 'APPROVED',
+          reference: paymentRef,
+        },
+        ...prev,
+      ]);
     }
 
-    const refundAmount = 120;
-    setSpentToday((prev) => Math.max(0, prev - refundAmount));
-
-    const refundEntry: ActivityEntry = {
-      id: `REF-${Math.floor(1000 + Math.random() * 9000)}`,
-      timestamp: nowTime(),
-      title_ka: `თანხის დაბრუნება (${orderNumber})`,
-      title_en: `Order Refund (${orderNumber})`,
-      amount_gel: refundAmount,
-      status: 'APPROVED',
-      reference: paymentRef,
-    };
-    setHistory((prev) => [refundEntry, ...prev]);
-
     return {
-      approved: true,
-      confidence: 0.96,
-      reason_ka: 'ფოტო-ინსპექციით დადასტურდა ნივთის დაზიანება — თანხა ავტომატურად დაბრუნდა.',
-      reason_en: 'Visual inspection confirmed physical damage — refund has been issued.',
+      approved: data.approved,
+      confidence: data.confidence ?? 0.95,
+      reason_ka: data.reason_ka,
+      reason_en: 'Visual inspection completed.',
+      refund_id: data.refund_tx_id,
     };
   };
 
@@ -294,12 +438,18 @@ export function App() {
           <AgentChat
             lang={lang}
             darkMode={darkMode}
+            userEmail={settings.user_email}
             messages={messages}
+            onStartConversation={handleStartConversation}
             onSendMessage={handleSendMessage}
             onEmailDecision={handleEmailDecision}
             onResetSession={() => {
               setMessages([]);
+              setSelectedProduct(null);
+              setActivePendingTx(null);
+              setStage('IDLE');
               setSpentToday(0);
+              setSettings((prev) => ({ ...prev, user_email: '' }));
             }}
           />
         </div>

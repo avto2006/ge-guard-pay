@@ -33,6 +33,7 @@ export function MandateCard({
       max_budget: maxBudget,
       daily_budget: dailyBudget,
       validity_minutes: validityMinutes,
+      user_email: settings.user_email,
     };
     await onSaveSettings(updated);
     setShowSummaryModal(true);

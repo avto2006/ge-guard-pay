@@ -11,6 +11,20 @@ export interface BudgetSettings {
   max_budget: number;
   daily_budget: number;
   validity_minutes: number;
+  user_email: string;
+}
+
+export type ConversationStage =
+  | 'IDLE'
+  | 'AWAITING_EMAIL'
+  | 'AWAITING_PRODUCT'
+  | 'AWAITING_CLARIFICATION'
+  | 'READY';
+
+export interface PendingOrderDraft {
+  item_name: string;
+  price_gel: number;
+  specs?: string;
 }
 
 export interface ChatMessage {
@@ -23,6 +37,7 @@ export interface ChatMessage {
   tx_id?: string | null;
   requires_email_confirm?: boolean;
   resolution?: 'APPROVED' | 'CANCELLED' | 'EXPIRED';
+  quick_replies?: string[];
 }
 
 export interface ActivityEntry {

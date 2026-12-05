@@ -1,5 +1,15 @@
-import { useState, useEffect } from 'react';
-import { Bot, Send, RotateCcw, Mail, Clock, CheckCircle2, XCircle, Sparkles } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import {
+  Bot,
+  Send,
+  RotateCcw,
+  Mail,
+  Clock,
+  CheckCircle2,
+  XCircle,
+  Sparkles,
+  Play,
+} from 'lucide-react';
 import { Language, translations } from '../i18n';
 import { ChatMessage } from '../types';
 
@@ -7,13 +17,21 @@ interface EmailConfirmBoxProps {
   lang: Language;
   darkMode: boolean;
   txId: string;
+  userEmail: string;
   onConfirm: (txId: string) => void;
   onCancel: (txId: string) => void;
 }
 
-function EmailConfirmBox({ lang, darkMode, txId, onConfirm, onCancel }: EmailConfirmBoxProps) {
+function EmailConfirmBox({
+  lang,
+  darkMode,
+  txId,
+  userEmail,
+  onConfirm,
+  onCancel,
+}: EmailConfirmBoxProps) {
   const t = translations[lang];
-  const [secondsLeft, setSecondsLeft] = useState(600); // 10 წუთი = 600 წამი
+  const [secondsLeft, setSecondsLeft] = useState(600);
 
   useEffect(() => {
     if (secondsLeft <= 0) return;
@@ -48,7 +66,10 @@ function EmailConfirmBox({ lang, darkMode, txId, onConfirm, onCancel }: EmailCon
         </div>
       </div>
 
-      <p className="text-xs leading-relaxed opacity-90 mb-3">{t.emailConfirmDesc}</p>
+      <p className="text-xs leading-relaxed opacity-90 mb-1">{t.emailConfirmDesc}</p>
+      <p className="text-xs font-mono font-semibold text-emerald-500 mb-3">
+        {userEmail || 'user@ge-guard.ge'}
+      </p>
 
       {isExpired ? (
         <div className="text-xs font-semibold text-rose-500">{t.expiredText}</div>
@@ -83,7 +104,9 @@ function EmailConfirmBox({ lang, darkMode, txId, onConfirm, onCancel }: EmailCon
 interface AgentChatProps {
   lang: Language;
   darkMode: boolean;
+  userEmail: string;
   messages: ChatMessage[];
+  onStartConversation: () => void;
   onSendMessage: (text: string) => void;
   onEmailDecision: (txId: string, approved: boolean) => void;
   onResetSession: () => void;
@@ -92,13 +115,20 @@ interface AgentChatProps {
 export function AgentChat({
   lang,
   darkMode,
+  userEmail,
   messages,
+  onStartConversation,
   onSendMessage,
   onEmailDecision,
   onResetSession,
 }: AgentChatProps) {
   const t = translations[lang];
   const [input, setInput] = useState('');
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,9 +137,17 @@ export function AgentChat({
     setInput('');
   };
 
+  const lastAssistantMsg = [...messages].reverse().find((m) => m.sender === 'assistant');
+  const dynamicChips =
+    lastAssistantMsg?.quick_replies && lastAssistantMsg.quick_replies.length > 0
+      ? lastAssistantMsg.quick_replies
+      : userEmail
+      ? [t.chipMouse, t.chipJacket, t.chipPhone, t.chipLaptop]
+      : [];
+
   return (
     <div
-      className={`rounded-2xl border flex flex-col h-[640px] transition-colors ${
+      className={`rounded-2xl border flex flex-col h-[660px] transition-colors ${
         darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200 shadow-xs'
       }`}
     >
@@ -166,9 +204,21 @@ export function AgentChat({
               <Sparkles className="w-6 h-6" />
             </div>
             <h3 className="font-bold text-base mb-1.5">{t.welcomeTitle}</h3>
-            <p className={`text-xs leading-relaxed ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+            <p
+              className={`text-xs leading-relaxed mb-5 ${
+                darkMode ? 'text-slate-400' : 'text-slate-500'
+              }`}
+            >
               {t.welcomeDesc}
             </p>
+            <button
+              type="button"
+              onClick={onStartConversation}
+              className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm shadow-sm transition-all cursor-pointer"
+            >
+              <Play className="w-4 h-4 fill-current" />
+              <span>{t.startBtn}</span>
+            </button>
           </div>
         ) : (
           messages.map((msg) => (
@@ -192,7 +242,7 @@ export function AgentChat({
                   <span>{msg.timestamp}</span>
                 </div>
 
-                <p>{msg.text}</p>
+                <p className="whitespace-pre-line">{msg.text}</p>
 
                 {msg.status === 'ALLOW' && (
                   <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 font-semibold text-[11px]">
@@ -213,6 +263,7 @@ export function AgentChat({
                     lang={lang}
                     darkMode={darkMode}
                     txId={msg.tx_id}
+                    userEmail={userEmail}
                     onConfirm={(id) => onEmailDecision(id, true)}
                     onCancel={(id) => onEmailDecision(id, false)}
                   />
@@ -235,6 +286,7 @@ export function AgentChat({
             </div>
           ))
         )}
+        <div ref={bottomRef} />
       </div>
 
       {/* Quick Chips & Input */}
@@ -243,31 +295,33 @@ export function AgentChat({
           darkMode ? 'border-slate-800 bg-slate-950/40' : 'border-slate-100 bg-slate-50/60'
         }`}
       >
-        <div className="mb-2.5">
-          <span
-            className={`block text-[11px] font-medium mb-1.5 ${
-              darkMode ? 'text-slate-400' : 'text-slate-500'
-            }`}
-          >
-            {t.quickRequestsTitle}
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-           {[t.chipMouse, t.chipJacket, t.chipLaptop].map((chip) => (
-              <button
-                key={chip}
-                type="button"
-                onClick={() => onSendMessage(chip)}
-                className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
-                  darkMode
-                    ? 'bg-slate-900 border-slate-800 text-slate-300 hover:border-emerald-500/50'
-                    : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-500'
-                }`}
-              >
-                {chip}
-              </button>
-            ))}
+        {dynamicChips.length > 0 && (
+          <div className="mb-2.5">
+            <span
+              className={`block text-[11px] font-medium mb-1.5 ${
+                darkMode ? 'text-slate-400' : 'text-slate-500'
+              }`}
+            >
+              {t.quickRequestsTitle}
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {dynamicChips.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => onSendMessage(chip)}
+                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'bg-slate-900 border-slate-800 text-slate-300 hover:border-emerald-500/50'
+                      : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-500'
+                  }`}
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
         <form onSubmit={handleSend} className="flex gap-2">
           <input
