@@ -166,3 +166,5 @@ export const translations = {
     refundRejectedTitle: 'Refund Rejected',
   },
 } as const;
+
+export const DEFAULT_LANGUAGE = "ka" as const;

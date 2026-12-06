@@ -89,7 +89,7 @@ export function HitlModal({
   const titleId = useId();
   const subtitleId = useId();
 
-  const t = translations[lang] ?? translations[DEFAULT_LANGUAGE];
+  const t: any = (translations as any)[lang] ?? (translations as any)[DEFAULT_LANGUAGE];
   const isBusy = Boolean(loading || submittingAction !== null);
   const approvalId = pending?.approval_id ?? null;
 
@@ -419,13 +419,13 @@ export function HitlModal({
               <span>{t.hitl.reasonsTitle}</span>
             </h3>
 
-            {pending.reasons.length === 0 ? (
+            {(pending.reasons ?? []).length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {t.common.none}
               </p>
             ) : (
               <ul className="space-y-2">
-                {pending.reasons.map((reason, index) => (
+                {(pending.reasons ?? []).map((reason: any, index: number) => (
                   <li
                     key={`${index}-${reason}`}
                     className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-white/80 px-3 py-2 text-xs leading-relaxed text-slate-700 dark:bg-slate-900/80 dark:text-slate-200"

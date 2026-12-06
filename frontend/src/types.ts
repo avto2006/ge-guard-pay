@@ -57,3 +57,66 @@ export interface RefundResult {
   reason_en: string;
   refund_id?: string;
 }
+// Auto-added compatibility types for build
+export type Language = "ka" | "en" | string;
+
+export interface Mandate {
+  budget?: number;
+  total_budget?: number;
+  remaining_budget?: number;
+  remaining_total?: number;
+  spent?: number;
+  single_tx_limit?: number;
+  daily_limit?: number;
+  [key: string]: any;
+}
+
+export interface PendingApproval {
+  id?: string;
+  title?: string;
+  amount?: number;
+  merchant?: string;
+  reasons?: string[];
+  [key: string]: any;
+}
+
+export interface ApproveResponse {
+  ok?: boolean;
+  status?: string;
+  message?: string;
+  [key: string]: any;
+}
+
+export interface AuditEntry {
+  id?: string | number;
+  timestamp?: string;
+  action?: string;
+  hash?: string;
+  prev_hash?: string;
+  details?: any;
+  [key: string]: any;
+}
+
+export interface ChatResponse {
+  reply?: string;
+  message?: string;
+  response?: string;
+  pending_approval?: PendingApproval | null;
+  [key: string]: any;
+}
+
+export interface RedTeamResponse {
+  ok?: boolean;
+  blocked?: boolean;
+  summary?: string;
+  details?: any;
+  [key: string]: any;
+}
+
+export interface RefundResponse {
+  ok?: boolean;
+  status?: string;
+  refunded_amount?: number;
+  message?: string;
+  [key: string]: any;
+}

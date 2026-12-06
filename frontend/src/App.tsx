@@ -6,7 +6,6 @@ import {
   Send,
   ExternalLink,
   CheckCircle2,
-  AlertTriangle,
   XCircle,
   Search,
   Upload,
