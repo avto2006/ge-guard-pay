@@ -8,7 +8,7 @@ import {
   RefundResponse,
 } from "./types";
 
-export const API_BASE = "http://localhost:8000/api";
+export const API_BASE = import.meta.env.VITE_API_URL ?? (typeof window !== "undefined" && window.location.hostname === "localhost" ? "http://localhost:8000/api" : "/api");
 
 export type RedTeamScenario = "injection" | "overrun" | "tampered";
 

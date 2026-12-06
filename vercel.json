@@ -1,0 +1,52 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "mcp": {
+      "root": "backend",
+      "framework": "fastapi",
+      "entrypoint": "mcp_server.py"
+    },
+    "firewall": {
+      "root": "backend",
+      "framework": "fastapi",
+      "entrypoint": "firewall.py"
+    },
+    "backend": {
+      "root": "backend",
+      "framework": "fastapi",
+      "entrypoint": "main.py",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "mcp",
+          "format": "url",
+          "env": "MCP_URL"
+        },
+        {
+          "type": "service",
+          "service": "firewall",
+          "format": "url",
+          "env": "FIREWALL_URL"
+        }
+      ]
+    },
+    "frontend": {
+      "root": "frontend",
+      "framework": "vite"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "backend"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
+      }
+    }
+  ]
+}
