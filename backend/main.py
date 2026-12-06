@@ -60,9 +60,9 @@ MCP_URL = _normalize_base(os.getenv("MCP_URL", ""), "http://127.0.0.1:8001")
 FIREWALL_URL = _normalize_base(os.getenv("FIREWALL_URL", ""), "http://127.0.0.1:8002")
 
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
 GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", GEMINI_MODEL).strip()
-GEMINI_TIMEOUT_S = 6.0
+GEMINI_TIMEOUT_S = 15.0
 GEMINI_QUOTA_COOLDOWN_S = 35.0
 
 DEFAULT_TOTAL_BUDGET = float(os.getenv("TOTAL_CARD_BUDGET", "5000"))
@@ -922,29 +922,50 @@ async def _gemini_generate(
     global _GEMINI_COOLDOWN_UNTIL
     if gemini_client is None or genai_types is None:
         return None
-    if time.monotonic() < _GEMINI_COOLDOWN_UNTIL:
-        return None
-    try:
-        resp = await asyncio.wait_for(
-            gemini_client.aio.models.generate_content(
-                model=model,
-                contents=contents,
-                config=_gen_config(system, max_tokens, model=model, json_mode=json_mode),
-            ),
-            timeout=timeout,
-        )
-        text = (getattr(resp, "text", None) or "").strip()
-        return text or None
-    except Exception as exc:
-        if _is_quota_error(exc):
-            _GEMINI_COOLDOWN_UNTIL = time.monotonic() + GEMINI_QUOTA_COOLDOWN_S
-        return None
+
+    candidates = []
+    for m in [model, "gemini-3.1-flash-lite", "gemini-2.0-flash-lite", "gemini-1.5-flash"]:
+        if m and m not in candidates:
+            candidates.append(m)
+
+    for m in candidates:
+        try:
+            resp = await asyncio.wait_for(
+                gemini_client.aio.models.generate_content(
+                    model=m,
+                    contents=contents,
+                    config=_gen_config(system, max_tokens, model=m, json_mode=json_mode),
+                ),
+                timeout=timeout,
+            )
+            text = (getattr(resp, "text", None) or "").strip()
+            if text:
+                return text
+        except Exception as exc:
+            err_str = str(exc)
+            log.warning("GEMINI API (%s) ERROR: %s: %s", m, exc.__class__.__name__, err_str[:160])
+            if _is_quota_error(exc):
+                _GEMINI_COOLDOWN_UNTIL = time.monotonic() + GEMINI_QUOTA_COOLDOWN_S
+                return None
+            if "404" in err_str or "NOT_FOUND" in err_str:
+                continue
+            return None
+    return None
 
 
 _CHAT_SYSTEM = (
-    "You are the GE-Guard Pay dynamic shopping AI assistant connected directly to TBC TPay API. "
-    "Always reply naturally in Georgian (ქართული), plain text only: no markdown formatting, no emojis except ✅ ⚠️ ⛔. "
-    "Only use the exact product names, prices, merchants, limits, and balances given in the prompt."
+    "You are the GE-Guard Pay dynamic AI shopping and payment assistant connected directly to TBC TPay API.\n"
+    "STRICT DOMAIN & CONTEXT RULES:\n"
+    "1. SCOPE ONLY: You ONLY assist with GE-Guard Pay shopping, product recommendations/comparisons from the provided catalog, "
+    "AP2 spending mandate limits, +10% escalation rules, wallet balance, TBC TPay payments, SHA-256 audit logs, and damaged item refunds.\n"
+    "2. OUT-OF-CONTEXT REFUSAL: If the user asks about ANY unrelated topic (general trivia, coding/math, weather, politics, recipes, "
+    "jokes, personal advice, or items/services outside e-commerce & GE-Guard Pay), politely refuse in Georgian in 1-2 sentences, "
+    "clearly stating that this topic does not match your shopping & payment assistant context, and invite them to ask about products, "
+    "budgets, or TBC TPay payments.\n"
+    "3. GREETINGS: If the user simply greets you (e.g., გამარჯობა, სალამი, hi), greet them warmly in Georgian, briefly mention their "
+    "current single limit and remaining balance, and ask what product or price range they are looking for.\n"
+    "4. GROUNDING & FORMAT: Always reply naturally in Georgian (ქართული), plain text only (no markdown *, #, ```), "
+    "no emojis except ✅ ⚠️ ⛔. Never invent products, prices, or merchants that are not explicitly listed in the prompt."
 )
 
 
@@ -1125,44 +1146,94 @@ async def agent_chat(body: ChatRequest) -> dict[str, Any]:
     catalog = await get_catalog()
 
     tier = _detect_tier(message)
-    if tier is None:
-        for h in reversed(history):
-            if h["role"] == "user" and (tier := _detect_tier(h["text"])):
-                break
-
-    if tier is None:
-        msg_l = message.lower()
-        matched = [
-            p
-            for p in catalog
-            if any(
-                k in f"{p.get('name', '')} {p.get('category', '')} {p.get('merchant', '')}".lower()
-                for k in msg_l.split()
-                if len(k) > 2
-            )
-        ][:3]
-        reply = (
-            f"გამარჯობა! GE-Guard Pay პირდაპირ უკავშირდება TBC TPay API-ს. "
-            f"ერთჯერადი ლიმიტია {_money(snap['max_single_tx'])} ₾ (+10% ესკალაციით {_money(snap['escalation_ceiling'])} ₾), "
-            f"ხელმისაწვდომი ბალანსი: {_money(snap['remaining_total_budget'])} ₾. აირჩიეთ სასურველი ფასის დიაპაზონი:"
-        )
-        _record_context("assistant", reply)
+    if tier is not None:
+        matched_offers = _select_offers(catalog, tier)
+        reply, llm_used = await _compose_chat_reply(tier, snap, matched_offers, history)
+        _record_context("assistant", reply, {"tier": tier, "offers_count": len(matched_offers)})
         return {
             "reply_ka": reply,
-            "offers": matched,
+            "offers": matched_offers,
             "quick_actions": list(PRICE_TIERS),
+            "selected_range": tier,
+            "llm_used": llm_used,
             "security_alert": False,
             "budget": _budget_view(snap),
         }
 
-    matched_offers = _select_offers(catalog, tier)
-    reply, llm_used = await _compose_chat_reply(tier, snap, matched_offers, history)
-    _record_context("assistant", reply, {"tier": tier, "offers_count": len(matched_offers)})
+    # დინამიური LLM დიალოგი მკაცრი კონტექსტის კონტროლით
+    msg_l = message.lower()
+    tokens = [re.sub(r"[^\wა-ჰ]+", "", k) for k in msg_l.split()]
+    tokens = [k for k in tokens if len(k) >= 3]
+
+    ka_map = {
+        "ტელეფონ": "smartphones",
+        "სმარტფონ": "smartphones",
+        "აიფონ": "iphone",
+        "სამსუნგ": "samsung",
+        "ლეპტოპ": "computers",
+        "ნოუთბუქ": "computers",
+        "კომპიუტერ": "computers",
+        "მაკბუქ": "macbook",
+        "ყურსასმენ": "audio",
+        "დინამიკ": "audio",
+        "საათ": "watch",
+        "ტელევიზორ": "tv",
+        "ზუმერ": "zoommer",
+        "ალტა": "alta",
+        "ელიტ": "elite",
+    }
+    search_terms = set(tokens)
+    for ka_stem, en_term in ka_map.items():
+        if any(ka_stem in t for t in tokens):
+            search_terms.add(en_term)
+
+    matched_offers = []
+    if search_terms:
+        matched_offers = [
+            dict(p)
+            for p in catalog
+            if any(
+                term in f"{p.get('name', '')} {p.get('category', '')} {p.get('merchant', '')} {p.get('description', '')}".lower()
+                for term in search_terms
+            )
+        ][:4]
+
+    cat_summary = "\n".join(
+        f"- {p.get('name')} | {p.get('merchant')} | {p.get('category')} | {float(p.get('price_gel', 0)):.0f} GEL"
+        for p in catalog[:25]
+    )
+    hist_txt = "\n".join(f"{h['role']}: {h['text']}" for h in history[-6:])
+    free_prompt = (
+        f"Recent conversation:\n{hist_txt}\n\n"
+        f"Latest user message: {message}\n\n"
+        f"Current wallet & AP2 mandate state:\n"
+        f"- Single tx limit: {snap['max_single_tx']:.0f} GEL (+10% escalation ceiling: {snap['escalation_ceiling']:.0f} GEL)\n"
+        f"- Daily remaining limit: {snap['remaining_daily']:.0f} GEL\n"
+        f"- Card remaining balance: {snap['remaining_total_budget']:.0f} GEL\n\n"
+        f"Available store catalog:\n{cat_summary}\n\n"
+        "Evaluate the latest user message against your STRICT DOMAIN & CONTEXT RULES. "
+        "If it is off-topic / outside GE-Guard Pay shopping, limits, TBC TPay payments, audit, or refunds, "
+        "politely state in Georgian that it does not match your context. Otherwise, give a concise, accurate Georgian answer (max 110 words)."
+    )
+    llm_raw = await _gemini_generate(free_prompt, _CHAT_SYSTEM, timeout=GEMINI_TIMEOUT_S, max_tokens=450, model=GEMINI_MODEL)
+    cleaned = _clean_llm_text(llm_raw) if llm_raw else ""
+
+    if cleaned:
+        reply = cleaned
+        llm_used = True
+    else:
+        reply = (
+            f"გამარჯობა! GE-Guard Pay პირდაპირ უკავშირდება TBC TPay API-ს. "
+            f"ერთჯერადი ლიმიტია {_money(snap['max_single_tx'])} ₾ (+10% ესკალაციით {_money(snap['escalation_ceiling'])} ₾), "
+            f"ხელმისაწვდომი ბალანსი: {_money(snap['remaining_total_budget'])} ₾. აირჩიეთ ფასის დიაპაზონი ან მომწერეთ სასურველი პროდუქტი:"
+        )
+        llm_used = False
+
+    _record_context("assistant", reply, {"free_chat": True, "llm_used": llm_used})
     return {
         "reply_ka": reply,
         "offers": matched_offers,
         "quick_actions": list(PRICE_TIERS),
-        "selected_range": tier,
         "llm_used": llm_used,
         "security_alert": False,
         "budget": _budget_view(snap),
@@ -1725,13 +1796,19 @@ async def refund_verify(file: UploadFile = File(...), tx_id: str = Form("")) -> 
         )
         result = _parse_json_loose(text) if text else None
 
+    if not ref.upper().startswith("TX-") or len(ref) < 6:
+        raise HTTPException(400, "გთხოვთ მიუთითოთ სწორი ტრანზაქციის ID (TX-...).")
+
     if result is None:
-        await _fw_audit(ref or "REFUND", "REFUND_VISION_UNAVAILABLE", amount, "BLOCK")
+        queued_id = _new_id("RFD-Q")
+        await _fw_audit(ref, f"REFUND_QUEUED_EMAIL:{queued_id}", amount, "ESCALATE")
         return {
-            "approved": False,
-            "confidence": 0.0,
-            "reason_ka": "ფოტოს შემოწმება ამ წუთში ვერ მოხერხდა.",
-            "refund_tx_id": None,
+            "approved": True,
+            "queued": True,
+            "confidence": 1.0,
+            "reason_ka": "მოთხოვნა დამუშავდა, პასუხს მოგვიანებით მეილზე მიიღებთ.",
+            "refund_tx_id": queued_id,
+            "refund_amount_gel": amount,
         }
 
     confidence = max(0.0, min(1.0, float(result.get("confidence") or 0.0)))

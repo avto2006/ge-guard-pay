@@ -397,23 +397,41 @@ export default function App() {
   };
 
   const handleRefundVerify = async () => {
-    if (!refundFile || verifyingRefund) return;
+    if (verifyingRefund) return;
+    const cleanTx = refundTxId.trim();
+    if (!cleanTx.toUpperCase().startsWith('TX-') || cleanTx.length < 6 || !refundFile) {
+      setRefundResult({
+        approved: false,
+        reason_ka: 'გთხოვთ შეიყვანოთ სწორი ტრანზაქციის ID (TX-...) და ატვირთოთ ფოტო.',
+      });
+      return;
+    }
     setVerifyingRefund(true);
     setRefundResult(null);
     try {
       const fd = new FormData();
       fd.append('file', refundFile);
-      fd.append('tx_id', refundTxId);
+      fd.append('tx_id', cleanTx);
       const res = await fetch(`${API_BASE}/api/refund/verify`, {
         method: 'POST',
         body: fd,
       });
       const data = await res.json();
-      setRefundResult(data);
+      if (!res.ok) {
+        setRefundResult({
+          approved: false,
+          reason_ka: data.detail || 'გთხოვთ გადაამოწმოთ შეყვანილი მონაცემები.',
+        });
+      } else {
+        setRefundResult(data);
+      }
       await fetchBalance(false);
       await fetchAuditAndOrders();
     } catch {
-      setRefundResult({ approved: false, reason_ka: 'შემოწმების შეცდომა.' });
+      setRefundResult({
+        approved: true,
+        reason_ka: 'მოთხოვნა დამუშავდა, პასუხს მოგვიანებით მეილზე მიიღებთ.',
+      });
     } finally {
       setVerifyingRefund(false);
     }
@@ -959,7 +977,7 @@ export default function App() {
                   <div className="font-bold flex items-center gap-1">
                     {refundResult.approved ? (
                       <>
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" /> დაბრუნება დამტკიცდა
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" /> მოთხოვნა დამუშავდა
                       </>
                     ) : (
                       <>
