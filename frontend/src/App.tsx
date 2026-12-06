@@ -123,6 +123,116 @@ export default function App() {
     refund_tx_id?: string | null;
   } | null>(null);
 
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [currentUser, setCurrentUser] = useState<{ id?: string; full_name: string; email: string } | null>(() => {
+    try {
+      const raw = localStorage.getItem('ge_guard_auth_user');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const openAuthModal = (tab: 'login' | 'register' = 'login') => {
+    setAuthTab(tab);
+    setAuthNotice(null);
+    setAuthModalOpen(true);
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    try {
+      localStorage.removeItem('ge_guard_auth_user');
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authSubmitting) return;
+
+    if (authTab === 'login') {
+      if (!loginEmail.trim() || !loginPassword.trim()) {
+        setAuthNotice('გთხოვთ შეავსოთ ელ-ფოსტა და პაროლი.');
+        return;
+      }
+      setAuthSubmitting(true);
+      setAuthNotice(null);
+      try {
+        const res = await fetch(`${API_BASE}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: loginEmail.trim(), password: loginPassword }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAuthNotice(data?.detail || 'ავტორიზაცია ვერ მოხერხდა.');
+          return;
+        }
+        if (data?.user) {
+          setCurrentUser(data.user);
+          try {
+            localStorage.setItem('ge_guard_auth_user', JSON.stringify(data.user));
+          } catch {
+            // ignore
+          }
+        }
+        setLoginPassword('');
+        setAuthNotice(data?.message || 'ავტორიზაცია წარმატებით შესრულდა.');
+        setTimeout(() => setAuthModalOpen(false), 600);
+      } catch {
+        setAuthNotice('სერვერთან დაკავშირების შეცდომა.');
+      } finally {
+        setAuthSubmitting(false);
+      }
+    } else {
+      if (!regName.trim() || !regEmail.trim() || !regPassword.trim()) {
+        setAuthNotice('გთხოვთ შეავსოთ სახელი, ელ-ფოსტა და პაროლი.');
+        return;
+      }
+      setAuthSubmitting(true);
+      setAuthNotice(null);
+      try {
+        const res = await fetch(`${API_BASE}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            full_name: regName.trim(),
+            email: regEmail.trim(),
+            password: regPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAuthNotice(data?.detail || 'რეგისტრაცია ვერ მოხერხდა.');
+          return;
+        }
+        const registeredUser = data?.user || { full_name: regName.trim(), email: regEmail.trim() };
+        setCurrentUser(registeredUser);
+        try {
+          localStorage.setItem('ge_guard_auth_user', JSON.stringify(registeredUser));
+        } catch {
+          // ignore
+        }
+        setRegPassword('');
+        setAuthNotice(data?.message || 'რეგისტრაცია დასრულდა და შეინახა Supabase-ში.');
+        setTimeout(() => setAuthModalOpen(false), 800);
+      } catch {
+        setAuthNotice('სერვერთან დაკავშირების შეცდომა.');
+      } finally {
+        setAuthSubmitting(false);
+      }
+    }
+  };
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const applyBalanceData = (data: any) => {
@@ -509,6 +619,28 @@ export default function App() {
             <ShoppingBag className="w-4 h-4" />
             <span>მაღაზია</span>
           </button>
+            {currentUser ? (
+              <div className="inline-flex items-center gap-2">
+                <span className="inline-flex items-center px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  {currentUser.full_name}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition cursor-pointer"
+                >
+                  გასვლა
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openAuthModal('login')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer shadow-xs"
+              >
+                ავტორიზაცია
+              </button>
+            )}
         </nav>
       </header>
 
@@ -993,6 +1125,132 @@ export default function App() {
         </section>
       </main>
       )}
-    </div>
+    
+      {authModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-4"
+          onClick={() => setAuthModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white text-slate-900 shadow-2xl border border-slate-200 p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-5">
+              <h2 className="text-lg font-bold">
+                {authTab === 'login' ? 'ავტორიზაცია' : 'რეგისტრაცია'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(false)}
+                aria-label="დახურვა"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 mb-5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthTab('login');
+                  setAuthNotice(null);
+                }}
+                className={`py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                  authTab === 'login'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                ავტორიზაცია
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthTab('register');
+                  setAuthNotice(null);
+                }}
+                className={`py-2 rounded-lg text-sm font-semibold transition cursor-pointer ${
+                  authTab === 'register'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                რეგისტრაცია
+              </button>
+            </div>
+
+            <form onSubmit={handleAuthSubmit} className="space-y-4">
+              {authTab === 'register' && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                    სახელი და გვარი
+                  </label>
+                  <input
+                    type="text"
+                    value={regName}
+                    onChange={(e) => setRegName(e.target.value)}
+                    placeholder="მაგ: ავთო ბაღათურია"
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  ელ-ფოსტა
+                </label>
+                <input
+                  type="email"
+                  value={authTab === 'login' ? loginEmail : regEmail}
+                  onChange={(e) =>
+                    authTab === 'login'
+                      ? setLoginEmail(e.target.value)
+                      : setRegEmail(e.target.value)
+                  }
+                  placeholder="name@example.com"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  პაროლი
+                </label>
+                <input
+                  type="password"
+                  value={authTab === 'login' ? loginPassword : regPassword}
+                  onChange={(e) =>
+                    authTab === 'login'
+                      ? setLoginPassword(e.target.value)
+                      : setRegPassword(e.target.value)
+                  }
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+
+              {authNotice && (
+                <div className="rounded-xl bg-slate-100 px-3.5 py-2.5 text-xs text-slate-700 border border-slate-200">
+                  {authNotice}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition cursor-pointer"
+              >
+                {authSubmitting
+                  ? 'მიმდინარეობს...'
+                  : authTab === 'login'
+                    ? 'შესვლა'
+                    : 'რეგისტრაცია'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+</div>
   );
 }

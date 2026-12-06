@@ -1027,6 +1027,177 @@ async def _compose_chat_reply(
     return _fallback_reply(tier, snap, rows), False
 
 
+
+import hashlib
+import secrets
+
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    or os.getenv("SUPABASE_KEY")
+    or os.getenv("SUPABASE_ANON_KEY")
+    or ""
+).strip()
+AUTH_TABLE = (os.getenv("SUPABASE_USERS_TABLE") or "ge_guard_users").strip()
+
+
+class RegisterRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+def _hash_password(password: str, salt: str | None = None) -> str:
+    salt_hex = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_hex.encode("utf-8"), 120_000)
+    return f"{salt_hex}${dk.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, expected_hex = stored_hash.split("$", 1)
+        computed_hex = _hash_password(password, salt_hex).split("$", 1)[1]
+        return secrets.compare_digest(computed_hex, expected_hex)
+    except Exception:
+        return False
+
+
+def _supabase_headers() -> dict[str, str]:
+    key = (SUPABASE_KEY or "").strip()
+    try:
+        key.encode("ascii")
+    except UnicodeEncodeError:
+        raise HTTPException(
+            500,
+            "SUPABASE_KEY შეიცავს არასწორ (არა-ASCII) სიმბოლოებს. გადაამოწმეთ backend/.env ფაილი.",
+        )
+    return {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+
+
+@app.post("/api/auth/register")
+async def auth_register(body: RegisterRequest) -> dict[str, Any]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise HTTPException(
+            500,
+            "Supabase არ არის კონფიგურირებული (მიუთითეთ SUPABASE_URL და SUPABASE_SERVICE_ROLE_KEY backend/.env-ში).",
+        )
+
+    full_name = (body.full_name or "").strip()
+    email = (body.email or "").strip().lower()
+    password = body.password or ""
+
+    if len(full_name) < 2:
+        raise HTTPException(400, "გთხოვთ შეიყვანოთ სახელი და გვარი (მინ. 2 სიმბოლო).")
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(400, "გთხოვთ შეიყვანოთ სწორი ელ-ფოსტა.")
+    if len(password) < 4:
+        raise HTTPException(400, "პაროლი უნდა შედგებოდეს მინიმუმ 4 სიმბოლოსგან.")
+
+    rest_url = f"{SUPABASE_URL}/rest/v1/{AUTH_TABLE}"
+    headers = _supabase_headers()
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            check_res = await client.get(
+                rest_url,
+                params={"select": "id,email", "email": f"eq.{email}"},
+                headers=headers,
+            )
+            if check_res.status_code >= 400:
+                raise HTTPException(502, f"Supabase წაკითხვის შეცდომა: {check_res.text[:180]}")
+
+            existing = check_res.json()
+            if isinstance(existing, list) and len(existing) > 0:
+                raise HTTPException(409, "ამ ელ-ფოსტით მომხმარებელი უკვე რეგისტრირებულია.")
+
+            password_hash = _hash_password(password)
+            ins_res = await client.post(
+                rest_url,
+                json={"full_name": full_name, "email": email, "password_hash": password_hash},
+                headers=headers,
+            )
+            if ins_res.status_code >= 400:
+                raise HTTPException(502, f"Supabase-ში შენახვის შეცდომა: {ins_res.text[:180]}")
+
+            rows = ins_res.json()
+            created = rows[0] if isinstance(rows, list) and rows else {"email": email, "full_name": full_name}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Supabase-თან დაკავშირების შეცდომა: {str(exc)[:160]}")
+
+    user_obj = {
+        "id": created.get("id"),
+        "full_name": created.get("full_name", full_name),
+        "email": created.get("email", email),
+    }
+    return {
+        "ok": True,
+        "message": "რეგისტრაცია წარმატებით დასრულდა და მონაცემები სამუდამოდ შეინახა Supabase-ში.",
+        "user": user_obj,
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: LoginRequest) -> dict[str, Any]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise HTTPException(
+            500,
+            "Supabase არ არის კონფიგურირებული (მიუთითეთ SUPABASE_URL და SUPABASE_SERVICE_ROLE_KEY backend/.env-ში).",
+        )
+
+    email = (body.email or "").strip().lower()
+    password = body.password or ""
+
+    if not email or not password:
+        raise HTTPException(400, "გთხოვთ შეიყვანოთ ელ-ფოსტა და პაროლი.")
+
+    rest_url = f"{SUPABASE_URL}/rest/v1/{AUTH_TABLE}"
+    headers = _supabase_headers()
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.get(
+                rest_url,
+                params={"select": "id,full_name,email,password_hash", "email": f"eq.{email}"},
+                headers=headers,
+            )
+            if res.status_code >= 400:
+                raise HTTPException(502, f"Supabase წაკითხვის შეცდომა: {res.text[:180]}")
+            rows = res.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"Supabase-თან დაკავშირების შეცდომა: {str(exc)[:160]}")
+
+    if not isinstance(rows, list) or len(rows) == 0:
+        raise HTTPException(401, "მომხმარებელი ამ ელ-ფოსტით არ მოიძებნა.")
+
+    user_row = rows[0]
+    if not _verify_password(password, user_row.get("password_hash", "")):
+        raise HTTPException(401, "ელ-ფოსტა ან პაროლი არასწორია.")
+
+    user_obj = {
+        "id": user_row.get("id"),
+        "full_name": user_row.get("full_name") or email.split("@")[0],
+        "email": user_row.get("email") or email,
+    }
+    return {
+        "ok": True,
+        "message": "ავტორიზაცია წარმატებით შესრულდა.",
+        "user": user_obj,
+    }
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     async def probe(url: str) -> Optional[dict]:
