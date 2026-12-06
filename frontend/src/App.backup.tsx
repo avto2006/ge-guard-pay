@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
+import { getProductPhotoDataUrl } from './productImages';
 import {
   ShieldCheck,
   RefreshCw,
@@ -622,7 +623,7 @@ export default function App() {
                                   src={offer.image_url}
                                   alt={offer.name}
                                   className="w-full h-28 object-cover bg-slate-100"
-                                />
+                                 onError={(e) => { const img = e.currentTarget; if (!img.dataset.fb) { img.dataset.fb = '1'; img.src = getProductPhotoDataUrl({ name: img.alt || 'Product' }); } }} />
                               )}
                               <div className="p-3">
                                 <div className="font-bold text-xs text-slate-900">{offer.name}</div>

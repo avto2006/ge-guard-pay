@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { getProductPhotoDataUrl } from './productImages';
 import {
   Search,
   SlidersHorizontal,
@@ -560,7 +561,7 @@ export default function StorefrontView({
                               src={product.image_url}
                               alt={product.name}
                               className="w-full h-full object-cover hover:scale-105 transition duration-300"
-                            />
+                             onError={(e) => { const img = e.currentTarget; if (!img.dataset.fb) { img.dataset.fb = '1'; img.src = getProductPhotoDataUrl({ name: img.alt || 'Product' }); } }} />
                           )}
                           <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-900/85 text-white text-[11px] font-semibold">
                             {product.merchant}
