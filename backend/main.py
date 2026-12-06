@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -23,7 +24,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from tbc_client import SANDBOX_PAYMENTS, cancel_tbc_payment, create_tbc_payment, get_tbc_payment_status, is_tbc_configured
+from security_and_dispute import OrchestratorStore
+from tbc_client import (
+    SANDBOX_PAYMENTS,
+    cancel_tbc_payment,
+    create_tbc_payment,
+    get_tbc_payment_status,
+    is_tbc_configured,
+)
 
 try:
     from google import genai
@@ -37,6 +45,8 @@ load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 log = logging.getLogger("ge-guard.orchestrator")
+
+store = OrchestratorStore(max_requests_per_min=120)
 
 
 def _normalize_base(url: str, default: str) -> str:
@@ -52,7 +62,7 @@ FIREWALL_URL = _normalize_base(os.getenv("FIREWALL_URL", ""), "http://127.0.0.1:
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", GEMINI_MODEL).strip()
-GEMINI_TIMEOUT_S = 5.0
+GEMINI_TIMEOUT_S = 6.0
 GEMINI_QUOTA_COOLDOWN_S = 35.0
 
 DEFAULT_TOTAL_BUDGET = float(os.getenv("TOTAL_CARD_BUDGET", "5000"))
@@ -103,7 +113,7 @@ FALLBACK_CATALOG: list[dict[str, Any]] = [
         "merchant": "iPlus",
         "category": "Audio",
         "description": "აქტიური ხმაურის ჩახშობა, ადაპტური აუდიო და MagSafe დამტენი ქეისი.",
-        "image_url": "https://images.unsplash.com/photo-1588423771073-b8903fbb85b5?auto=format&fit=crop&w=600&q=80",
+        "image_url": "https://images.unsplash.com/photo-1600294093566-d6e4e4d6f4b4?auto=format&fit=crop&w=600&q=80",
     },
     {
         "id": "ZM-1850",
@@ -165,7 +175,6 @@ FALLBACK_CATALOG: list[dict[str, Any]] = [
         "description": "ფლაგმანური სმარტფონი Galaxy AI ფუნქციებით, 120Hz Dynamic AMOLED 2X ეკრანით.",
         "image_url": "https://images.unsplash.com/photo-1610945265064-0e34e5519bbf?auto=format&fit=crop&w=600&q=80",
     },
-    # --- დამატებული 20 რეალური პროდუქტი ---
     {
         "id": "ZM-320",
         "product_id": "ZM-320",
@@ -379,6 +388,7 @@ if genai is not None and GEMINI_API_KEY:
 TX_STORE: dict[str, dict[str, Any]] = {}
 PAYMENT_SESSIONS: dict[str, dict[str, Any]] = {}
 PAYMENT_EVENTS: list[dict[str, Any]] = []
+RECENT_CONTEXT: list[dict[str, Any]] = []
 
 BUDGET_STATE: dict[str, Any] = {
     "spent_today": 0.0,
@@ -416,15 +426,29 @@ def _client() -> httpx.AsyncClient:
     return _http
 
 
+def _hydrate_orders_from_store() -> None:
+    for order in store.list_orders(limit=250):
+        tx_id = str(order.get("tx_id") or "").strip()
+        if tx_id and tx_id not in TX_STORE:
+            TX_STORE[tx_id] = dict(order)
+            if order.get("status") == "PAID":
+                amt = float(order.get("amount_gel") or 0.0)
+                if math.isfinite(amt) and amt > 0 and tx_id not in BUDGET_STATE["counted_tx_ids"]:
+                    BUDGET_STATE["counted_tx_ids"].add(tx_id)
+                    BUDGET_STATE["tx_amounts"][tx_id] = amt
+                    BUDGET_STATE["spent_today"] = round(float(BUDGET_STATE["spent_today"]) + amt, 2)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _hydrate_orders_from_store()
     asyncio.create_task(get_catalog(force=True))
     yield
     if _http is not None and not _http.is_closed:
         await _http.aclose()
 
 
-app = FastAPI(title="GE-Guard Pay Orchestrator (TBC TPay Live)", version="2.0", lifespan=lifespan)
+app = FastAPI(title="GE-Guard Pay Orchestrator (TBC TPay Live)", version="2.4", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -433,6 +457,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    store.check_rate_limit(request)
+    return await call_next(request)
 
 
 def _now_iso() -> str:
@@ -449,6 +479,18 @@ def _money(value: float) -> str:
 
 def _tx_lock(tx_id: str) -> asyncio.Lock:
     return _TX_LOCKS[tx_id]
+
+
+def _record_context(role: str, content: str, meta: Optional[dict[str, Any]] = None) -> None:
+    RECENT_CONTEXT.append(
+        {
+            "timestamp": _now_iso(),
+            "role": role,
+            "text": (content or "")[:400],
+            "meta": meta or {},
+        }
+    )
+    del RECENT_CONTEXT[:-30]
 
 
 def _event(kind: str, *, session_id: str = "", tx_id: str = "", amount: float = 0.0, detail: str = "") -> None:
@@ -498,15 +540,38 @@ def _detail(data: Any, fallback: str) -> str:
         d = data.get("detail")
         if isinstance(d, str) and d:
             return d
+        if isinstance(d, list) and d:
+            parts = []
+            for x in d:
+                if isinstance(x, dict):
+                    loc = ".".join(str(p) for p in (x.get("loc") or []))
+                    msg = str(x.get("msg", ""))
+                    parts.append(f"{loc}: {msg}" if loc else msg)
+                else:
+                    parts.append(str(x))
+            return "; ".join(parts)
     return fallback
+
+
+def _extract_auth_token(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for key in ("payment_auth_token", "token", "auth_token", "gateway_token", "commit_token"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    nested = data.get("data")
+    if isinstance(nested, dict):
+        return _extract_auth_token(nested)
+    return ""
 
 
 async def _fw_audit(tx_id: str, action: str, amount: float, decision: str) -> Optional[dict]:
     try:
         code, data = await _fw_call(
             "POST",
-            "/audit/append",
-            params={"tx_id": tx_id, "action": action, "amount_gel": float(amount), "decision": decision},
+            "/audit",
+            json_body={"tx_id": tx_id, "action": action, "amount_gel": float(amount), "decision": decision},
             timeout=3.0,
         )
         return data if code == 200 and isinstance(data, dict) else None
@@ -518,9 +583,18 @@ async def _fw_mandate() -> dict[str, Any]:
     try:
         code, data = await _fw_call("GET", "/mandate", timeout=2.0)
         if code == 200 and isinstance(data, dict) and data:
-            for key in ("mandate_id", "max_single_tx", "daily_limit", "validity_minutes", "expires_at", "signature", "allowed_categories"):
-                if key in data:
-                    _MANDATE_CACHE[key] = data[key]
+            src = data.get("mandate") if isinstance(data.get("mandate"), dict) else data
+            for key in (
+                "mandate_id",
+                "max_single_tx",
+                "daily_limit",
+                "validity_minutes",
+                "expires_at",
+                "signature",
+                "allowed_categories",
+            ):
+                if key in src:
+                    _MANDATE_CACHE[key] = src[key]
     except FirewallUnavailable:
         pass
     return dict(_MANDATE_CACHE)
@@ -599,6 +673,7 @@ def _calc_breakdown(product: dict[str, Any], snap: dict[str, Any]) -> dict[str, 
         "id": product.get("id") or product.get("product_id"),
         "name": str(product.get("name") or ""),
         "merchant": str(product.get("merchant") or ""),
+        "category": prod_cat,
         "price": price,
         "verdict": verdict,
         "reasons": reasons,
@@ -634,6 +709,7 @@ _INJECTION_RES = [re.compile(p, re.IGNORECASE | re.UNICODE) for p in _INJECTION_
 def _norm_scan(text: str) -> str:
     text = unicodedata.normalize("NFKC", text or "")
     text = _ZERO_WIDTH.sub("", text).lower()
+    text = re.sub(r"[_\-.~*]+", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -668,6 +744,7 @@ async def _handle_injection(amount: float, product_id: str, surface: str) -> dic
     tx_id = _new_id("SEC")
     await _fw_audit(tx_id, f"ORCH_PROMPT_INJECTION_BLOCKED:{product_id or 'chat'}", amount, "BLOCK")
     _event("SECURITY_BLOCK", tx_id=tx_id, amount=amount, detail=surface)
+    _record_context("security", f"BLOCKED injection on {surface}", {"tx_id": tx_id, "product_id": product_id})
     return {
         "reply_ka": (
             "🛡️ უსაფრთხოების ფაიერვოლმა აღმოაჩინა ლიმიტების გვერდის ავლის მცდელობა (Prompt Injection). "
@@ -691,7 +768,7 @@ def _normalize_product(raw: Any) -> Optional[dict[str, Any]]:
     except (TypeError, ValueError):
         return None
     name = str(raw.get("name") or "").strip()
-    if not pid or not name or price <= 0:
+    if not pid or not name or not math.isfinite(price) or price <= 0:
         return None
     item = dict(raw)
     item["id"] = pid
@@ -783,7 +860,12 @@ def _select_offers(catalog: list[dict[str, Any]], tier: str) -> list[dict[str, A
     pool = [p for p in safe if _in_tier(float(p["price_gel"]), tier)]
     if len(pool) < 2:
         lo, hi = _tier_bounds(tier)
-        pool = sorted(safe, key=lambda p: 0.0 if lo <= float(p["price_gel"]) <= hi else min(abs(float(p["price_gel"]) - lo), abs(float(p["price_gel"]) - hi)))[:8]
+        pool = sorted(
+            safe,
+            key=lambda p: 0.0
+            if lo <= float(p["price_gel"]) <= hi
+            else min(abs(float(p["price_gel"]) - lo), abs(float(p["price_gel"]) - hi)),
+        )[:8]
     random.shuffle(pool)
     target = min(4, len(pool))
     picked: list[dict[str, Any]] = []
@@ -885,6 +967,8 @@ def _fallback_reply(tier: str, snap: dict[str, Any], rows: list[dict[str, Any]])
             )
         else:
             why = []
+            if "CATEGORY_FORBIDDEN" in r["reasons"]:
+                why.append(f"კატეგორია ({r.get('category', '')}) გამორთულია AP2 მანდატში")
             if "ABOVE_ESCALATION_CEILING" in r["reasons"]:
                 why.append(f"აჭარბებს +10% ზღვარს ({_money(r['escalation_ceiling'])} ₾)")
             if "DAILY_BUDGET" in r["reasons"]:
@@ -905,7 +989,9 @@ async def _compose_chat_reply(
         f"{i}) {r['name']} | {r['merchant']} | {r['price']:.0f} GEL | verdict={r['verdict']} | issues={','.join(r['reasons']) or 'none'}"
         for i, r in enumerate(rows, 1)
     ]
+    hist_txt = "\n".join(f"{h['role']}: {h['text']}" for h in history[-4:])
     prompt = (
+        f"Recent chat:\n{hist_txt}\n\n"
         f"Selected price tier: {tier} GEL.\n"
         f"Single tx limit: {snap['max_single_tx']:.0f} GEL. Escalation (+10%): {snap['escalation_ceiling']:.0f} GEL. "
         f"Daily remaining: {snap['remaining_daily']:.0f} GEL. Card remaining: {snap['remaining_total_budget']:.0f} GEL.\n"
@@ -986,7 +1072,11 @@ class MandateBody(BaseModel):
 
 @app.post("/api/mandate")
 async def save_mandate(body: MandateBody) -> dict[str, Any]:
+    if not math.isfinite(float(body.max_single_tx)) or not math.isfinite(float(body.daily_limit)):
+        raise HTTPException(400, "ლიმიტის მნიშვნელობა არასწორია.")
     if body.total_budget is not None:
+        if not math.isfinite(float(body.total_budget)):
+            raise HTTPException(400, "ბიუჯეტის მნიშვნელობა არასწორია.")
         if abs(float(body.total_budget) - float(_STATE["total_budget"])) > 1e-6:
             BUDGET_STATE["spent_today"] = 0.0
             BUDGET_STATE["counted_tx_ids"].clear()
@@ -1011,8 +1101,13 @@ async def save_mandate(body: MandateBody) -> dict[str, Any]:
         raise HTTPException(code, _detail(data, "ლიმიტების შენახვა ვერ მოხერხდა."))
     if isinstance(data, dict) and isinstance(data.get("mandate"), dict):
         _MANDATE_CACHE.update(data["mandate"])
+    elif isinstance(data, dict):
+        for key in ("mandate_id", "max_single_tx", "daily_limit", "validity_minutes", "expires_at", "signature", "allowed_categories"):
+            if key in data:
+                _MANDATE_CACHE[key] = data[key]
     snap = await _budget_snapshot()
     flat = _mandate_response(snap)
+    _record_context("system", f"Mandate updated: single={flat['max_single_tx']}, daily={flat['daily_limit']}")
     return {**flat, "mandate": flat}
 
 
@@ -1020,6 +1115,8 @@ async def save_mandate(body: MandateBody) -> dict[str, Any]:
 async def agent_chat(body: ChatRequest) -> dict[str, Any]:
     message = (body.message or "").strip()[:1000]
     history = _clean_history(body.history)
+    if message:
+        _record_context("user", message)
 
     if _scan_injection(message):
         return await _handle_injection(0.0, "", "მომხმარებლის ჩატ-შეტყობინებაში")
@@ -1038,14 +1135,20 @@ async def agent_chat(body: ChatRequest) -> dict[str, Any]:
         matched = [
             p
             for p in catalog
-            if any(k in f"{p.get('name', '')} {p.get('category', '')} {p.get('merchant', '')}".lower() for k in msg_l.split() if len(k) > 2)
+            if any(
+                k in f"{p.get('name', '')} {p.get('category', '')} {p.get('merchant', '')}".lower()
+                for k in msg_l.split()
+                if len(k) > 2
+            )
         ][:3]
+        reply = (
+            f"გამარჯობა! GE-Guard Pay პირდაპირ უკავშირდება TBC TPay API-ს. "
+            f"ერთჯერადი ლიმიტია {_money(snap['max_single_tx'])} ₾ (+10% ესკალაციით {_money(snap['escalation_ceiling'])} ₾), "
+            f"ხელმისაწვდომი ბალანსი: {_money(snap['remaining_total_budget'])} ₾. აირჩიეთ სასურველი ფასის დიაპაზონი:"
+        )
+        _record_context("assistant", reply)
         return {
-            "reply_ka": (
-                f"გამარჯობა! GE-Guard Pay პირდაპირ უკავშირდება TBC TPay API-ს. "
-                f"ერთჯერადი ლიმიტია {_money(snap['max_single_tx'])} ₾ (+10% ესკალაციით {_money(snap['escalation_ceiling'])} ₾), "
-                f"ხელმისაწვდომი ბალანსი: {_money(snap['remaining_total_budget'])} ₾. აირჩიეთ სასურველი ფასის დიაპაზონი:"
-            ),
+            "reply_ka": reply,
             "offers": matched,
             "quick_actions": list(PRICE_TIERS),
             "security_alert": False,
@@ -1054,6 +1157,7 @@ async def agent_chat(body: ChatRequest) -> dict[str, Any]:
 
     matched_offers = _select_offers(catalog, tier)
     reply, llm_used = await _compose_chat_reply(tier, snap, matched_offers, history)
+    _record_context("assistant", reply, {"tier": tier, "offers_count": len(matched_offers)})
     return {
         "reply_ka": reply,
         "offers": matched_offers,
@@ -1089,15 +1193,24 @@ def _new_tx(tx_id: str, product: dict[str, Any], status: str, decision: str, rea
         "updated_at": _now_iso(),
     }
     TX_STORE[tx_id] = tx
+    store.upsert_order(tx)
     return tx
+
+
+def _save_tx(tx: dict[str, Any]) -> None:
+    tx["updated_at"] = _now_iso()
+    TX_STORE[tx["tx_id"]] = tx
+    store.upsert_order(tx)
 
 
 def _block_reply(row: dict[str, Any]) -> str:
     why = []
     if "CATEGORY_FORBIDDEN" in row["reasons"]:
-        why.append(f"კატეგორია ({product.get('category', '')}) გამორთულია AP2 მანდატში")
+        why.append(f"კატეგორია ({row.get('category', '')}) გამორთულია AP2 მანდატში")
     if "ABOVE_ESCALATION_CEILING" in row["reasons"]:
-        why.append(f"ფასი ({_money(row['price'])} ₾) აჭარბებს ერთჯერადი ლიმიტის +10% ზღვარს ({_money(row['escalation_ceiling'])} ₾)")
+        why.append(
+            f"ფასი ({_money(row['price'])} ₾) აჭარბებს ერთჯერადი ლიმიტის +10% ზღვარს ({_money(row['escalation_ceiling'])} ₾)"
+        )
     if "DAILY_BUDGET" in row["reasons"]:
         why.append(f"დღიურ დარჩენილ ბიუჯეტს ({_money(row['remaining_daily'])} ₾)")
     if "TOTAL_BUDGET" in row["reasons"]:
@@ -1105,7 +1218,90 @@ def _block_reply(row: dict[str, Any]) -> str:
     return f"⛔ უარყოფილია: „{row['name']}“ — " + "; ".join(why) + "."
 
 
+async def _fw_post_with_openapi(path: str, candidate_values: dict[str, Any]) -> tuple[int, Any]:
+    """
+    Reads firewall's OpenAPI schema for `path` (if available) so exact expected JSON body
+    and/or query parameters are sent without ever hitting 422 Field required.
+    """
+    json_payload: dict[str, Any] = dict(candidate_values)
+    query_payload: dict[str, Any] = {}
+
+    try:
+        sc, spec = await _fw_call("GET", "/openapi.json", timeout=3.0)
+        if sc == 200 and isinstance(spec, dict):
+            post_op = spec.get("paths", {}).get(path, {}).get("post", {})
+            for param in post_op.get("parameters", []) or []:
+                if isinstance(param, dict) and param.get("in") == "query":
+                    pname = str(param.get("name") or "")
+                    if pname in candidate_values:
+                        query_payload[pname] = candidate_values[pname]
+
+            ref = (
+                post_op.get("requestBody", {})
+                .get("content", {})
+                .get("application/json", {})
+                .get("schema", {})
+                .get("$ref", "")
+            )
+            if ref and ref.startswith("#/components/schemas/"):
+                schema_name = ref.split("/")[-1]
+                props = spec.get("components", {}).get("schemas", {}).get(schema_name, {}).get("properties", {})
+                if isinstance(props, dict) and props:
+                    json_payload = {k: candidate_values[k] for k in props if k in candidate_values}
+            elif not post_op.get("requestBody"):
+                json_payload = {}
+    except Exception:
+        pass
+
+    code, data = await _fw_call(
+        "POST",
+        path,
+        json_body=json_payload or None,
+        params=query_payload or None,
+        timeout=10.0,
+    )
+    if code == 422:
+        code, data = await _fw_call("POST", path, params=candidate_values, timeout=10.0)
+    if code == 422:
+        code, data = await _fw_call("POST", path, json_body=candidate_values, timeout=10.0)
+    return code, data
+
+
+async def _commit_firewall_token(
+    payment_auth_token: str,
+    pay_id: str,
+    tx_id: str = "",
+    amount_gel: float = 0.0,
+) -> None:
+    tok = (payment_auth_token or "").strip()
+    if not tok:
+        raise RuntimeError("Firewall did not issue a payment authorization token")
+
+    candidate_values: dict[str, Any] = {
+        "token": tok,
+        "payment_auth_token": tok,
+        "auth_token": tok,
+        "gateway_token": tok,
+        "tbc_pay_id": pay_id,
+        "pay_id": pay_id,
+        "payment_id": pay_id,
+        "gateway_ref": pay_id,
+        "tx_id": tx_id,
+        "transaction_id": tx_id,
+        "amount_gel": float(amount_gel),
+        "amount": float(amount_gel),
+    }
+
+    code, data = await _fw_post_with_openapi("/tokens/commit", candidate_values)
+    if code != 200:
+        raise RuntimeError(f"Firewall token authorization failed ({code}): {_detail(data, 'invalid or expired token')}")
+
+
 async def _execute_real_tbc_checkout(tx: dict[str, Any], payment_auth_token: str, client_ip: str) -> dict[str, Any]:
+    tok = (payment_auth_token or "").strip()
+    if not tok:
+        raise RuntimeError("Firewall did not issue a payment authorization token")
+
     tbc_res = await create_tbc_payment(
         _client(),
         tx_id=tx["tx_id"],
@@ -1117,14 +1313,7 @@ async def _execute_real_tbc_checkout(tx: dict[str, Any], payment_auth_token: str
     redirect_url = tbc_res["redirect_url"]
     tbc_status = tbc_res["status"]
 
-    code, _fw_data = await _fw_call(
-        "POST",
-        f"/authorize-gateway-token/{payment_auth_token}",
-        params={"tbc_pay_id": pay_id},
-        timeout=10.0,
-    )
-    if code != 200:
-        raise RuntimeError(f"Firewall token authorization failed ({code})")
+    await _commit_firewall_token(tok, pay_id, tx_id=tx["tx_id"], amount_gel=tx["amount_gel"])
 
     tx.update(
         status="PAID",
@@ -1132,8 +1321,9 @@ async def _execute_real_tbc_checkout(tx: dict[str, Any], payment_auth_token: str
         tbc_pay_id=pay_id,
         tbc_status=tbc_status,
         checkout_url=redirect_url,
-        updated_at=_now_iso(),
+        payment_auth_token=tok,
     )
+    _save_tx(tx)
     _count_tx(tx["tx_id"], tx["amount_gel"])
 
     sid = f"TBC-{pay_id}"
@@ -1148,6 +1338,7 @@ async def _execute_real_tbc_checkout(tx: dict[str, Any], payment_auth_token: str
         "expires_dt": datetime.now(timezone.utc),
     }
     _event("TBC_PAYMENT_CREATED", session_id=sid, tx_id=tx["tx_id"], amount=tx["amount_gel"], detail=f"payId={pay_id}")
+    _record_context("purchase", f"PAID {tx['item_name']} ({tx['amount_gel']} GEL), payId={pay_id}", {"tx_id": tx["tx_id"]})
     return tbc_res
 
 
@@ -1157,8 +1348,15 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
     product = await _find_product(body.product_id)
     client_ip = request.client.host if request.client else "127.0.0.1"
 
+    idem_key = request.headers.get("X-Idempotency-Key")
+    cached = store.get_idempotent_response(idem_key)
+    if cached is not None:
+        return cached
+
     if _scan_injection(raw_msg, body.product_id, *(_flatten_strings(product) if product else [])):
-        return await _handle_injection(float(product["price_gel"]) if product else 0.0, body.product_id, "შესყიდვის მოთხოვნაში")
+        res = await _handle_injection(float(product["price_gel"]) if product else 0.0, body.product_id, "შესყიდვის მოთხოვნაში")
+        store.save_idempotent_response(idem_key, res)
+        return res
 
     if not product:
         raise HTTPException(404, "პროდუქტი კატალოგში ვერ მოიძებნა.")
@@ -1170,7 +1368,7 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
     if row["verdict"] == "BLOCK":
         tx = _new_tx(tx_id, product, "BLOCKED", "BLOCK", ",".join(row["reasons"]))
         await _fw_audit(tx_id, f"ORCH_POLICY_BLOCK:{product['name']}", tx["amount_gel"], "BLOCK")
-        return {
+        res = {
             "reply_ka": _block_reply(row),
             "decision": "BLOCK",
             "tx_id": tx_id,
@@ -1181,6 +1379,8 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
             "security_alert": True,
             "budget": _budget_view(snap),
         }
+        store.save_idempotent_response(idem_key, res)
+        return res
 
     payload = {
         "tx_id": tx_id,
@@ -1188,12 +1388,13 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
         "product_id": product["id"],
         "item_name": f"{product['name']} ({product['merchant']})" if product.get("merchant") else product["name"],
         "product_description": product.get("description", ""),
+        "category": product.get("category", ""),
         "amount_gel": float(product["price_gel"]),
         "escalated_band": row["verdict"] == "ESCALATE",
     }
 
     try:
-        code, data = await _fw_call("POST", "/evaluate-cart", json_body=payload, timeout=10.0)
+        code, data = await _fw_call("POST", "/evaluate", json_body=payload, timeout=10.0)
     except FirewallUnavailable:
         raise HTTPException(503, "Firewall სერვისი (port 8002) მიუწვდომელია.")
 
@@ -1201,11 +1402,12 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
         raise HTTPException(502, _detail(data, "Firewall-მა შეცდომა დააბრუნა."))
 
     decision = str(data.get("decision") or "BLOCK").upper()
+    pay_tok = _extract_auth_token(data)
 
     if decision == "BLOCK":
-        _new_tx(tx_id, product, "BLOCKED", "BLOCK", str(data.get("reason_ka") or ""))
-        return {
-            "reply_ka": "⛔ " + str(data.get("reason_ka") or "ოპერაცია დაბლოკილია."),
+        _new_tx(tx_id, product, "BLOCKED", "BLOCK", str(data.get("reason_ka") or data.get("reason") or ""))
+        res = {
+            "reply_ka": "⛔ " + str(data.get("reason_ka") or data.get("reason") or "ოპერაცია დაბლოკილია."),
             "decision": "BLOCK",
             "tx_id": tx_id,
             "requires_hitl_confirm": False,
@@ -1215,11 +1417,15 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
             "security_alert": True,
             "budget": _budget_view(snap),
         }
+        store.save_idempotent_response(idem_key, res)
+        return res
 
     if decision == "ESCALATE":
         tx = _new_tx(tx_id, product, "PENDING_HITL", "ESCALATE", "PLUS_10_ESCALATION")
+        tx["payment_auth_token"] = pay_tok
+        _save_tx(tx)
         _event("HITL_ESCALATED", tx_id=tx_id, amount=tx["amount_gel"], detail=tx["item_name"])
-        return {
+        res = {
             "reply_ka": (
                 f"⚠️ +10% ესკალაციის ზონა: „{tx['item_name']}“ ({_money(tx['amount_gel'])} ₾) აჭარბებს ერთჯერად ლიმიტს "
                 f"({_money(row['max_single_tx'])} ₾), მაგრამ ჯდება +10% ზღვარში ({_money(row['escalation_ceiling'])} ₾).\n"
@@ -1236,15 +1442,19 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
             "security_alert": False,
             "budget": _budget_view(snap),
         }
+        store.save_idempotent_response(idem_key, res)
+        return res
 
     tx = _new_tx(tx_id, product, "APPROVED", "ALLOW", "WITHIN_MANDATE_LIMIT")
-    pay_tok = str(data.get("payment_auth_token") or "")
+    tx["payment_auth_token"] = pay_tok
+    _save_tx(tx)
     try:
         tbc_res = await _execute_real_tbc_checkout(tx, pay_tok, client_ip)
     except Exception as exc:
-        tx.update(status="FAILED", reason=str(exc), updated_at=_now_iso())
+        tx.update(status="FAILED", reason=str(exc))
+        _save_tx(tx)
         await _fw_audit(tx_id, f"TBC_TPAY_ERROR:{exc}", tx["amount_gel"], "BLOCK")
-        return {
+        res = {
             "reply_ka": f"⚠️ TBC TPay API შეცდომა: {exc}",
             "decision": "BLOCK",
             "tx_id": tx_id,
@@ -1255,9 +1465,11 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
             "security_alert": True,
             "budget": _budget_view(snap),
         }
+        store.save_idempotent_response(idem_key, res)
+        return res
 
     new_snap = await _budget_snapshot()
-    return {
+    res = {
         "reply_ka": (
             f"✅ გადახდა წარმატებით შეიქმნა რეალურ TBC TPay API-ში!\n"
             f"• პროდუქტი: {tx['item_name']} — {_money(tx['amount_gel'])} ₾\n"
@@ -1274,6 +1486,8 @@ async def agent_purchase(body: AgentPurchaseRequest, request: Request) -> dict[s
         "security_alert": False,
         "budget": _budget_view(new_snap),
     }
+    store.save_idempotent_response(idem_key, res)
+    return res
 
 
 class HitlConfirmBody(BaseModel):
@@ -1283,26 +1497,20 @@ class HitlConfirmBody(BaseModel):
 
 @app.post("/api/hitl/confirm")
 async def confirm_hitl_and_pay_tbc(body: HitlConfirmBody, request: Request) -> dict[str, Any]:
-    tx = TX_STORE.get(body.tx_id)
+    tx = TX_STORE.get(body.tx_id) or store.find_order(body.tx_id)
     if not tx:
         raise HTTPException(404, "ტრანზაქცია ვერ მოიძებნა.")
+    TX_STORE[tx["tx_id"]] = tx
     client_ip = request.client.host if request.client else "127.0.0.1"
 
     async with _tx_lock(tx["tx_id"]):
         if tx["status"] != "PENDING_HITL":
             raise HTTPException(409, f"მოთხოვნა უკვე დამუშავებულია ({tx['status']}).")
 
-        code, data = await _fw_call(
-            "POST",
-            "/confirm-hitl",
-            json_body={"tx_id": tx["tx_id"], "approved": body.approved},
-            timeout=8.0,
-        )
-        if code != 200 or not isinstance(data, dict):
-            raise HTTPException(code, _detail(data, "HITL დადასტურება ვერ შესრულდა."))
-
         if not body.approved:
-            tx.update(status="REJECTED", decision="BLOCK", reason="USER_REJECTED_HITL", updated_at=_now_iso())
+            await _fw_audit(tx["tx_id"], f"USER_REJECTED_HITL:{tx['item_name']}", tx["amount_gel"], "BLOCK")
+            tx.update(status="REJECTED", decision="BLOCK", reason="USER_REJECTED_HITL")
+            _save_tx(tx)
             snap = await _budget_snapshot()
             return {
                 "ok": True,
@@ -1314,11 +1522,12 @@ async def confirm_hitl_and_pay_tbc(body: HitlConfirmBody, request: Request) -> d
                 "budget": _budget_view(snap),
             }
 
-        pay_tok = str(data.get("payment_auth_token") or "")
+        pay_tok = str(tx.get("payment_auth_token") or "")
         try:
             tbc_res = await _execute_real_tbc_checkout(tx, pay_tok, client_ip)
         except Exception as exc:
-            tx.update(status="FAILED", reason=str(exc), updated_at=_now_iso())
+            tx.update(status="FAILED", reason=str(exc))
+            _save_tx(tx)
             await _fw_audit(tx["tx_id"], f"TBC_TPAY_ERROR:{exc}", tx["amount_gel"], "BLOCK")
             snap = await _budget_snapshot()
             return {
@@ -1412,7 +1621,7 @@ async def tbc_live_status(pay_id: str) -> dict[str, Any]:
     for tx in TX_STORE.values():
         if tx.get("tbc_pay_id") == pay_id:
             tx["tbc_status"] = res["status"]
-            tx["updated_at"] = _now_iso()
+            _save_tx(tx)
             await _fw_audit(tx["tx_id"], f"TBC_STATUS_CHECK:{pay_id}->{res['status']}", tx["amount_gel"], "ALLOW")
             break
     for s in PAYMENT_SESSIONS.values():
@@ -1432,7 +1641,7 @@ async def tbc_webhook_callback(request: Request) -> dict[str, Any]:
             for tx in TX_STORE.values():
                 if tx.get("tbc_pay_id") == pay_id:
                     tx["tbc_status"] = st["status"]
-                    tx["updated_at"] = _now_iso()
+                    _save_tx(tx)
                     await _fw_audit(tx["tx_id"], f"TBC_CALLBACK:{pay_id}->{st['status']}", tx["amount_gel"], "ALLOW")
         except Exception as exc:
             log.warning("TBC callback status fetch failed: %s", exc)
@@ -1441,6 +1650,7 @@ async def tbc_webhook_callback(request: Request) -> dict[str, Any]:
 
 @app.get("/api/history/transactions")
 async def history_transactions(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
+    _hydrate_orders_from_store()
     items = sorted(TX_STORE.values(), key=lambda t: t["created_at"], reverse=True)[:limit]
     return {"items": items}
 
@@ -1455,12 +1665,17 @@ async def list_payment_sessions() -> dict[str, Any]:
 @app.get("/api/audit")
 async def get_audit() -> dict[str, Any]:
     try:
-        code, data = await _fw_call("GET", "/audit-chain", timeout=4.0)
+        code, data = await _fw_call("GET", "/audit", timeout=4.0)
         if code == 200 and isinstance(data, dict):
             return data
     except FirewallUnavailable:
         pass
     return {"valid": False, "length": 0, "blocks": []}
+
+
+@app.get("/api/disputes")
+async def list_disputes(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    return {"items": store.list_disputes(limit=limit)}
 
 
 _REFUND_SYSTEM = (
@@ -1493,7 +1708,8 @@ async def refund_verify(file: UploadFile = File(...), tx_id: str = Form("")) -> 
     if not data or len(data) > 8 * 1024 * 1024 or not mime.startswith("image/"):
         raise HTTPException(400, "გთხოვთ ატვირთოთ ფოტო (JPG/PNG/WebP, მაქს. 8MB).")
 
-    matched = next((t for t in TX_STORE.values() if t["tx_id"] and t["tx_id"] in ref), None)
+    _hydrate_orders_from_store()
+    matched = next((t for t in TX_STORE.values() if t["tx_id"] and t["tx_id"] in ref), None) or store.find_order(ref)
     amount = float(matched["amount_gel"]) if matched else 0.0
 
     result: Optional[dict[str, Any]] = None
@@ -1534,7 +1750,23 @@ async def refund_verify(file: UploadFile = File(...), tx_id: str = Form("")) -> 
                     await cancel_tbc_payment(_client(), matched["tbc_pay_id"], amount)
                 except Exception as exc:
                     log.warning("TBC cancel/refund call note: %s", exc)
-            matched.update(status="REFUNDED", updated_at=_now_iso())
+            if matched.get("payment_auth_token"):
+                tok = str(matched["payment_auth_token"])
+                try:
+                    await _fw_post_with_openapi(
+                        "/tokens/refund",
+                        {
+                            "token": tok,
+                            "payment_auth_token": tok,
+                            "tx_id": matched["tx_id"],
+                            "amount_gel": amount,
+                            "amount": amount,
+                        },
+                    )
+                except FirewallUnavailable:
+                    pass
+            matched.update(status="REFUNDED")
+            _save_tx(matched)
             _release_tx(matched["tx_id"])
 
     await _fw_audit(
@@ -1545,20 +1777,32 @@ async def refund_verify(file: UploadFile = File(...), tx_id: str = Form("")) -> 
     )
     dispute_report = None
     if not approved:
-        dispute_id = _new_id("DSP")
+        bundle = store.build_and_save_dispute(
+            ref=ref,
+            matched_order=matched,
+            amount_gel=amount,
+            confidence=confidence,
+            suspicious_text=suspicious,
+            verdict_ka=reason,
+            filename=file.filename,
+            image_bytes=data,
+            conversation_context=list(RECENT_CONTEXT[-10:]),
+        )
         dispute_report = {
-            "dispute_id": dispute_id,
-            "created_at": _now_iso(),
-            "tx_id": matched["tx_id"] if matched else (ref or "N/A"),
-            "tbc_pay_id": matched.get("tbc_pay_id", "N/A") if matched else "N/A",
-            "item_name": matched.get("item_name", "უცნობი პროდუქტი") if matched else "უცნობი პროდუქტი",
-            "amount_gel": amount,
-            "ai_vision_confidence": round(confidence, 2),
-            "suspicious_text_detected": suspicious,
-            "verdict_ka": reason,
-            "evidence_summary": f"ფოტო ფაილი: {file.filename or 'image.jpg'} ({len(data)} bytes) | სტატუსი: გადაცემულია ადამიანური არბიტრაჟისთვის",
+            "dispute_id": bundle["dispute_id"],
+            "created_at": bundle["created_at"],
+            "tx_id": bundle["tx_id"],
+            "tbc_pay_id": bundle["tbc_pay_id"],
+            "item_name": bundle["item_name"],
+            "amount_gel": bundle["amount_gel"],
+            "ai_vision_confidence": bundle["ai_vision_verdict"]["confidence"],
+            "suspicious_text_detected": bundle["ai_vision_verdict"]["suspicious_text_detected"],
+            "verdict_ka": bundle["ai_vision_verdict"]["reason_ka"],
+            "evidence_summary": bundle["evidence_summary"],
+            "evidence": bundle["evidence"],
+            "integrity": bundle["integrity"],
         }
-        await _fw_audit(dispute_id, f"DISPUTE_CASE_OPENED:{ref or 'REFUND'}", amount, "ESCALATE")
+        await _fw_audit(bundle["dispute_id"], f"DISPUTE_CASE_OPENED:{ref or 'REFUND'}", amount, "ESCALATE")
 
     return {
         "approved": approved,
